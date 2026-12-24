@@ -145,6 +145,16 @@ db.exec(`
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS member_quota_snapshots (
+    group_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    remaining_5h_pct REAL,
+    remaining_weekly_pct REAL,
+    reported_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, member_id, pool_key)
+  );
 `);
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
@@ -375,6 +385,69 @@ function crossCheckTierAgainstSignals(reportedTier, model, thinkTok, reqCnt) {
     return { finalTier: inferredMin, tampered: true, expected: inferredMin };
   }
   return { finalTier: reportedTier, tampered: false, expected: null };
+}
+
+async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts }) {
+  if (!officialQuotas || typeof officialQuotas !== 'object') return;
+  const clampPct = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Math.min(100, Number(v))) : null);
+  const pools = Array.isArray(officialQuotas.pools) ? officialQuotas.pools.slice(0, 12) : [];
+  const normList = [];
+  for (const raw of pools) {
+    if (!raw || typeof raw !== 'object') continue;
+    const pk = normalizePoolKey(raw.pool_key || raw.poolKey || '');
+    const r5 = clampPct(raw.remaining_pct);
+    const r7 = clampPct(raw.weekly_remaining_pct);
+    if (r5 !== null || r7 !== null) normList.push({ pool_key: pk, r5, r7 });
+  }
+  if (!normList.length) return;
+
+  const upsertSnap = db.prepare(`
+    INSERT INTO member_quota_snapshots (group_id, member_id, pool_key, remaining_5h_pct, remaining_weekly_pct, reported_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(group_id, member_id, pool_key) DO UPDATE SET
+      remaining_5h_pct = excluded.remaining_5h_pct,
+      remaining_weekly_pct = excluded.remaining_weekly_pct,
+      reported_at = excluded.reported_at
+  `);
+  for (const item of normList) {
+    upsertSnap.run(member.group_id, member.member_id, item.pool_key, item.r5, item.r7, ts);
+  }
+
+  // 若该成员不是授信组长，则拿其上报余量与组长最近 15 分钟的权威余量做交叉比对
+  if (Number(member.is_trusted_quota_source || 0) === 1) return;
+  const grp = db.prepare(`SELECT official_5h_updated_at, official_pools_json FROM groups WHERE group_id = ?`).get(member.group_id);
+  if (!grp || !grp.official_pools_json || !grp.official_5h_updated_at || (ts - Number(grp.official_5h_updated_at)) > 900) return;
+
+  let leaderPools = [];
+  try { leaderPools = JSON.parse(grp.official_pools_json); } catch {}
+  for (const item of normList) {
+    const lp = leaderPools.find(x => x && x.pool_key === item.pool_key);
+    if (!lp) continue;
+    const diff5 = (item.r5 !== null && lp.remaining_pct !== null && lp.remaining_pct !== undefined)
+      ? Math.abs(item.r5 - Number(lp.remaining_pct)) : 0;
+    const diff7 = (item.r7 !== null && lp.weekly_remaining_pct !== null && lp.weekly_remaining_pct !== undefined)
+      ? Math.abs(item.r7 - Number(lp.weekly_remaining_pct)) : 0;
+    // 偏差 >= 15%（且不是刚满 100% 重置切换瞬间）即记入交叉比对异常留证
+    if ((diff5 >= 15 && item.r5 < 99.5 && Number(lp.remaining_pct) < 99.5) || (diff7 >= 15 && item.r7 < 99.5 && Number(lp.weekly_remaining_pct) < 99.5)) {
+      await recordTamperEvent({
+        group_id: member.group_id,
+        member_id: member.member_id,
+        display_name: member.display_name,
+        device_hash: '',
+        event_type: 'QUOTA_MISMATCH_WITH_LEADER',
+        severity: 'warn',
+        summary: `成员 ${member.display_name} 上报的 [${item.pool_key}] 余量 (5h:${item.r5 ?? '-'}% / 周:${item.r7 ?? '-'}%) 与组长权威余量 (5h:${lp.remaining_pct ?? '-'}% / 周:${lp.weekly_remaining_pct ?? '-'}%) 偏差过大（疑似伪造余量或登录了非本家庭组账号）`,
+        evidence: { pool_key: item.pool_key, member_5h: item.r5, leader_5h: lp.remaining_pct, member_7d: item.r7, leader_7d: lp.weekly_remaining_pct }
+      });
+    }
+  }
+}
+
+function computeMedian(nums) {
+  const arr = nums.filter(n => Number.isFinite(n)).sort((a, b) => a - b);
+  if (!arr.length) return null;
+  const mid = Math.floor(arr.length / 2);
+  return arr.length % 2 === 1 ? Number(arr[mid].toFixed(1)) : Number(((arr[mid - 1] + arr[mid]) / 2).toFixed(1));
 }
 
 function classifyModelPool(model) {
@@ -1261,9 +1334,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       await trackDeviceAndDetectSharing({ member, deviceHash: topDeviceHash, seenAccountCount, accountSwitches24h, ts });
-      // 官方配额组长权威锁：仅授信设备（默认组长本机）上报的官方余量才写入家庭组顶部大卡片
-      if (body.official_quotas && Number(member.is_trusted_quota_source || 0) === 1) {
-        await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
+      if (body.official_quotas) {
+        // 1. 所有合法成员上报的官方余量均写入快照并与组长做交叉比对
+        await recordMemberQuotaSnapshotAndCompare({ member, officialQuotas: body.official_quotas, ts });
+        // 2. 仅组长授信设备权威覆盖家庭组顶部主余量
+        if (Number(member.is_trusted_quota_source || 0) === 1) {
+          await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
+        }
       }
 
       // 将全组预警计算从 ingest 热路径异步节流剥离，绝不阻塞客户端响应
@@ -1857,12 +1934,27 @@ const server = http.createServer(async (req, res) => {
         memberPoolTotals[r.member_id][pk].tokens_7d += t7;
       }
 
+      // 查询近 30 分钟内普通成员上报的官方余量快照（用于与组长比对 & 组长离线时的中位数参考）
+      const peerSnapRows = db.prepare(`
+        SELECT s.pool_key, s.remaining_5h_pct, s.remaining_weekly_pct, s.reported_at, m.display_name, m.is_trusted_quota_source
+        FROM member_quota_snapshots s
+        JOIN members m ON m.member_id = s.member_id
+        WHERE s.group_id = ? AND s.reported_at >= ? AND m.active = 1
+      `).all(groupId, now - 1800);
+
       const enrichedOfficialPools = officialPools.map(p => {
         const tot = groupPoolTotals[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
         const rem5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? Number(p.remaining_pct) : null;
         const rem7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? Number(p.weekly_remaining_pct) : null;
         const used5 = rem5 !== null ? Number((100 - rem5).toFixed(1)) : null;
         const used7 = rem7 !== null ? Number((100 - rem7).toFixed(1)) : null;
+
+        const nonLeaderSnaps = peerSnapRows.filter(r => r.pool_key === p.pool_key && Number(r.is_trusted_quota_source || 0) === 0);
+        const peerRef5h = computeMedian(nonLeaderSnaps.map(r => r.remaining_5h_pct !== null ? Number(r.remaining_5h_pct) : NaN));
+        const peerRef7d = computeMedian(nonLeaderSnaps.map(r => r.remaining_weekly_pct !== null ? Number(r.remaining_weekly_pct) : NaN));
+        const leaderUpdatedAt = groupInfo?.official_5h_updated_at || est5h.checked_at || null;
+        const leaderStale = !leaderUpdatedAt || (now - Number(leaderUpdatedAt)) > 900;
+
         return {
           pool_key: p.pool_key,
           remaining_5h_pct: rem5,
@@ -1874,7 +1966,11 @@ const server = http.createServer(async (req, res) => {
           reported_tokens_5h: tot.tokens_5h,
           reported_tokens_7d: tot.tokens_7d,
           has_unreported_drain: Boolean((used5 !== null && used5 >= 3 && tot.tokens_5h === 0) || (used7 !== null && used7 >= 3 && tot.tokens_7d === 0)),
-          updated_at: groupInfo?.official_5h_updated_at || est5h.checked_at || null
+          updated_at: leaderUpdatedAt,
+          leader_stale: leaderStale,
+          peer_sample_count: nonLeaderSnaps.length,
+          peer_ref_5h_pct: peerRef5h,
+          peer_ref_weekly_pct: peerRef7d
         };
       });
 
@@ -2372,5 +2468,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.9 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.9.1 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

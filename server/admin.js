@@ -80,7 +80,10 @@ function renderOfficialPools(familyPools) {
     const warnHtml = p.has_unreported_drain
       ? `<div class="pool-warn">⚠️ 官方 5h 已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，但已接入成员在该池上报为 0 tokens（说明存在未安装插件的小伙伴正在使用此池）</div>`
       : '';
-    const upd = p.updated_at ? '插件实时同步于 ' + new Date(p.updated_at * 1000).toLocaleTimeString() : '待插件同步';
+    const upd = p.updated_at ? '组长同步于 ' + new Date(p.updated_at * 1000).toLocaleTimeString() : '待组长同步';
+    const peerHtml = p.peer_sample_count > 0
+      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员参考中位数 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.leader_stale ? '（组长已离线 >15m，可参考此值）' : '（已与组长自动比对）'}</div>`
+      : '';
     return `<div class="pool-card">
       <div class="pool-head">
         <span class="pool-title">${icon} ${esc(p.pool_key)} 额度池</span>
@@ -100,6 +103,7 @@ function renderOfficialPools(familyPools) {
           <div class="muted" style="font-size:11px;margin-top:5px;">已接入上报：${fmtK(p.reported_tokens_7d)} tokens</div>
         </div>
       </div>
+      ${peerHtml}
       ${warnHtml}
     </div>`;
   }).join('');
