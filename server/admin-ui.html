@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>agy-radar v0.5 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css" />
+  <link rel="stylesheet" href="/admin/admin.css?v=0.5.1" />
 </head>
 <body>
   <div class="wrap">
@@ -66,7 +66,11 @@
       <div class="detail-head">
         <h2>🔍 <span id="dMemberName">-</span> · 用量下钻详情</h2>
         <div class="controls">
-          <input type="month" id="monthPicker" onchange="onMonthChange()" />
+          <input type="month" id="monthPicker" onchange="onMonthChange()" title="按月查看" />
+          <button class="btn xs ghost" onclick="shiftDay(-1)" title="前一天">‹</button>
+          <input type="date" id="datePicker" onchange="onDateChange()" title="精确到天查看" />
+          <button class="btn xs ghost" onclick="shiftDay(1)" title="后一天">›</button>
+          <button class="btn xs ghost" onclick="jumpToday()">今天</button>
           <button class="btn xs ghost" onclick="closeDetail()">收起</button>
         </div>
       </div>
@@ -153,6 +157,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js"></script>
+  <script src="/admin/admin.js?v=0.5.1"></script>
 </body>
 </html>

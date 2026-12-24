@@ -110,8 +110,12 @@ function renderMemberGrid(members) {
 
     const s5 = Number(m.share_5h_pct || 0);
     const s7 = Number(m.share_7d_pct || 0);
-    const off5 = m.est_official_5h_used_pct !== null && m.est_official_5h_used_pct !== undefined ? ` · 约占总池 ${m.est_official_5h_used_pct}%` : '';
-    const off7 = m.est_official_7d_used_pct !== null && m.est_official_7d_used_pct !== undefined ? ` · 约占总池 ${m.est_official_7d_used_pct}%` : '';
+    const hasOff5 = m.est_official_5h_used_pct !== null && m.est_official_5h_used_pct !== undefined;
+    const hasOff7 = m.est_official_7d_used_pct !== null && m.est_official_7d_used_pct !== undefined;
+    const main5Pct = hasOff5 ? Number(m.est_official_5h_used_pct) : s5;
+    const main7Pct = hasOff7 ? Number(m.est_official_7d_used_pct) : s7;
+    const sub5Extra = hasOff5 ? ` · 占全组已耗 ${s5}%` : ' · 占全组已耗';
+    const sub7Extra = hasOff7 ? ` · 占全组已耗 ${s7}%` : ' · 占全组已耗';
 
     const risks = [];
     if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
@@ -124,14 +128,14 @@ function renderMemberGrid(members) {
         <span class="muted">${esc(stTitle)}</span>
       </div>
       <div class="m-metric">
-        <div class="m-metric-row"><span>⚡ 5h 周期已用</span><strong>${s5}%</strong></div>
-        <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, s5)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmt(m.tokens_5h)} tokens${off5}</div>
+        <div class="m-metric-row"><span>⚡ 5h 额度已用${hasOff5 ? '（占总池）' : ''}</span><strong>${main5Pct}%</strong></div>
+        <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, main5Pct)}%"></div></div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_5h)} tokens${sub5Extra}</div>
       </div>
       <div class="m-metric">
-        <div class="m-metric-row"><span>📅 周额度已用</span><strong>${s7}%</strong></div>
-        <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, s7)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmt(m.tokens_7d)} tokens${off7}</div>
+        <div class="m-metric-row"><span>📅 周额度已用${hasOff7 ? '（占总池）' : ''}</span><strong>${main7Pct}%</strong></div>
+        <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, main7Pct)}%"></div></div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_7d)} tokens${sub7Extra}</div>
       </div>
       ${risks.length ? `<div class="risk-row">${risks.join('')}</div>` : ''}
     </div>`;
@@ -158,8 +162,35 @@ function onMonthChange() {
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, '');
 }
 
+function onDateChange() {
+  const v = document.getElementById('datePicker').value;
+  if (!v) return;
+  selectedDate = v;
+  selectedMonth = v.slice(0, 7);
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+}
+
+function shiftDay(delta) {
+  const baseStr = selectedDate || new Date().toISOString().slice(0, 10);
+  const dt = new Date(baseStr + 'T12:00:00');
+  dt.setDate(dt.getDate() + delta);
+  const next = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  selectedDate = next;
+  selectedMonth = next.slice(0, 7);
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+}
+
+function jumpToday() {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  selectedDate = today;
+  selectedMonth = today.slice(0, 7);
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+}
+
 function selectDay(dateStr) {
   selectedDate = dateStr;
+  selectedMonth = dateStr.slice(0, 7);
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, dateStr);
 }
 
@@ -174,6 +205,8 @@ async function loadMemberDetail(memberId, month, date) {
   selectedMonth = d.monthly.month;
   selectedDate = d.daily.date;
   document.getElementById('monthPicker').value = selectedMonth;
+  const dp = document.getElementById('datePicker');
+  if (dp) dp.value = selectedDate;
   document.getElementById('dMemberName').textContent = d.member.display_name;
   document.getElementById('dMonthLabel').textContent = d.monthly.month;
   document.getElementById('dDateLabel').textContent = d.daily.date + (d.daily.is_today ? ' (今日)' : '');

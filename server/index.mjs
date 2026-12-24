@@ -547,6 +547,7 @@ const server = http.createServer(async (req, res) => {
       const htmlPath = path.join(import.meta.dirname, 'admin-ui.html');
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff'
       });
       return res.end(fs.readFileSync(htmlPath, 'utf8'));
@@ -558,6 +559,7 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(fpath)) return sendJson(res, 404, { error: 'ASSET_NOT_FOUND' });
       res.writeHead(200, {
         'Content-Type': fname.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff'
       });
       return res.end(fs.readFileSync(fpath, 'utf8'));
