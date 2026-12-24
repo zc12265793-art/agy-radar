@@ -12,8 +12,8 @@ const HEARTBEAT_TIMEOUT_SEC = Number(process.env.HEARTBEAT_TIMEOUT_SEC || 3600);
 const WEBHOOK_URL = process.env.WEBHOOK_URL || '';
 const MAX_BODY_BYTES = 1024 * 1024;
 
-if (!ADMIN_KEY || ADMIN_KEY.length < 16) {
-  console.error('❌ 启动失败：必须设置至少 16 位的环境变量 ADMIN_KEY');
+if (!ADMIN_KEY || ADMIN_KEY.length < 8) {
+  console.error('❌ 启动失败：必须设置至少 8 位的环境变量 ADMIN_KEY');
   process.exit(1);
 }
 
