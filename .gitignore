@@ -1,0 +1,9 @@
+node_modules/
+data/
+.tmp_smoke_data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+last-audit.json
+.DS_Store

@@ -1,0 +1,24 @@
+services:
+  agy-radar:
+    image: ghcr.io/${GITHUB_OWNER:-your-github-username}/agy-radar:latest
+    container_name: agy-radar
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - ADMIN_KEY=${ADMIN_KEY}
+      - MIN_CLIENT_VERSION=0.2.0
+      - HEARTBEAT_TIMEOUT_SEC=3600
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+    volumes:
+      - ./data:/app/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: agy-radar-updater
+    restart: unless-stopped
+    command: --label-enable --interval 300 --cleanup
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
