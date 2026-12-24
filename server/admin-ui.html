@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v0.4 家庭组额度看板</title>
+  <title>agy-radar v0.5 家庭组额度看板</title>
   <link rel="stylesheet" href="/admin/admin.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v0.4</small></h1>
+          <h1>agy-radar <small>v0.5</small></h1>
           <div class="sub">家庭组额度与思考强度雷达</div>
         </div>
       </div>
@@ -135,6 +135,18 @@
           </div>
         </div>
         <div id="alertsList"></div>
+        <h4 style="margin:14px 0 8px;font-size:13px;color:var(--muted);">🤖 Muse 群提醒与超额预警规则（不拦截，仅告警通知）</h4>
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="r5hShare" type="number" min="0" max="100" placeholder="单人5h占比上限%(0=关)" style="width:165px;" />
+          <input id="r7dShare" type="number" min="0" max="100" placeholder="单人周占比上限%(0=关)" style="width:165px;" />
+          <input id="rMin5h" type="number" min="0" max="100" placeholder="组5h余量预警%(如20)" style="width:155px;" />
+          <input id="rMin7d" type="number" min="0" max="100" placeholder="组周余量预警%(如20)" style="width:155px;" />
+        </div>
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="rWebhook" placeholder="Muse Webhook 地址（可选，超标自动推送）" style="flex:1;" />
+          <button class="btn primary" onclick="saveRules()">保存规则</button>
+        </div>
+        <div id="museApiHint" class="muted" style="font-size:11.5px;margin-bottom:10px;"></div>
         <h4 style="margin:14px 0 8px;font-size:13px;color:var(--muted);">最近 10 次官方掉电守恒对账记录</h4>
         <div id="quotaHistory"></div>
       </div>

@@ -100,10 +100,29 @@ db.exec(`
     conservation_status TEXT NOT NULL DEFAULT 'baseline',
     checked_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS group_rules (
+    group_id TEXT PRIMARY KEY,
+    max_member_5h_share_pct REAL DEFAULT 0,
+    max_member_7d_share_pct REAL DEFAULT 0,
+    max_member_5h_tokens INTEGER DEFAULT 0,
+    max_member_7d_tokens INTEGER DEFAULT 0,
+    min_group_5h_remaining_pct REAL DEFAULT 20,
+    min_group_weekly_remaining_pct REAL DEFAULT 20,
+    webhook_url TEXT DEFAULT '',
+    updated_at INTEGER NOT NULL
+  );
 `);
 
 for (const sql of [
   `ALTER TABLE groups ADD COLUMN last_official_total_tokens INTEGER DEFAULT 0`,
+  `ALTER TABLE groups ADD COLUMN official_5h_remaining_pct REAL`,
+  `ALTER TABLE groups ADD COLUMN official_5h_reset_time TEXT`,
+  `ALTER TABLE groups ADD COLUMN official_5h_updated_at INTEGER`,
+  `ALTER TABLE groups ADD COLUMN official_weekly_remaining_pct REAL`,
+  `ALTER TABLE groups ADD COLUMN official_weekly_reset_time TEXT`,
+  `ALTER TABLE groups ADD COLUMN official_weekly_updated_at INTEGER`,
+  `ALTER TABLE groups ADD COLUMN official_pools_json TEXT`,
   `ALTER TABLE members ADD COLUMN last_account_mode TEXT DEFAULT 'unknown'`,
   `ALTER TABLE members ADD COLUMN last_seen_account_count INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN last_account_switches_24h INTEGER DEFAULT 0`,
@@ -256,12 +275,155 @@ async function emitAlert({ group_id, member_id = null, alert_type, severity = 'w
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(group_id, member_id, alert_type, severity, message, JSON.stringify(detail), ts);
 
-  if (WEBHOOK_URL) {
-    fetch(WEBHOOK_URL, {
+  const ruleRow = db.prepare(`SELECT webhook_url FROM group_rules WHERE group_id = ?`).get(group_id);
+  const hook = (ruleRow && ruleRow.webhook_url) || WEBHOOK_URL;
+  if (hook) {
+    fetch(hook, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: `🚨 [agy-radar] [${severity.toUpperCase()}] ${alert_type}\n${message}` })
+      body: JSON.stringify({
+        source: 'agy-family-monitor',
+        group_id,
+        alert_type,
+        severity,
+        text: `🚨 [家庭组额度提醒] ${message}`,
+        detail
+      })
     }).catch(() => {});
+  }
+}
+
+function getGroupRules(groupId) {
+  const r = db.prepare(`SELECT * FROM group_rules WHERE group_id = ?`).get(groupId);
+  return {
+    group_id: groupId,
+    max_member_5h_share_pct: Number(r?.max_member_5h_share_pct || 0),
+    max_member_7d_share_pct: Number(r?.max_member_7d_share_pct || 0),
+    max_member_5h_tokens: Number(r?.max_member_5h_tokens || 0),
+    max_member_7d_tokens: Number(r?.max_member_7d_tokens || 0),
+    min_group_5h_remaining_pct: r ? Number(r.min_group_5h_remaining_pct || 0) : 20,
+    min_group_weekly_remaining_pct: r ? Number(r.min_group_weekly_remaining_pct || 0) : 20,
+    webhook_url: String(r?.webhook_url || '')
+  };
+}
+
+function buildMuseEvaluation(groupId) {
+  const now = nowSec();
+  const since5h = now - 5 * 3600;
+  const since7d = now - 168 * 3600;
+  const grp = db.prepare(`SELECT * FROM groups WHERE group_id = ?`).get(groupId) || {};
+  const rules = getGroupRules(groupId);
+
+  const rows = db.prepare(`
+    SELECT
+      m.member_id, m.display_name, m.active, m.last_heartbeat_at,
+      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
+      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
+    FROM members m
+    LEFT JOIN usage_buckets u ON m.member_id = u.member_id AND u.ts_bucket >= ?
+    WHERE m.group_id = ? AND m.active = 1
+    GROUP BY m.member_id
+    ORDER BY tokens_7d DESC, tokens_5h DESC
+  `).all(since5h, since7d, since7d, groupId);
+
+  const total5h = rows.reduce((s, x) => s + Number(x.tokens_5h || 0), 0);
+  const total7d = rows.reduce((s, x) => s + Number(x.tokens_7d || 0), 0);
+
+  const members = rows.map(r => ({
+    member_id: r.member_id,
+    display_name: r.display_name,
+    tokens_5h: Number(r.tokens_5h || 0),
+    share_5h_pct: total5h > 0 ? Number((Number(r.tokens_5h || 0) / total5h * 100).toFixed(1)) : 0,
+    tokens_7d: Number(r.tokens_7d || 0),
+    share_7d_pct: total7d > 0 ? Number((Number(r.tokens_7d || 0) / total7d * 100).toFixed(1)) : 0
+  }));
+
+  const exceeded = [];
+  const reasons = [];
+
+  const rem5h = grp.official_5h_remaining_pct !== null && grp.official_5h_remaining_pct !== undefined
+    ? Number(grp.official_5h_remaining_pct) : null;
+  const remWk = grp.official_weekly_remaining_pct !== null && grp.official_weekly_remaining_pct !== undefined
+    ? Number(grp.official_weekly_remaining_pct) : null;
+
+  if (rem5h !== null && rules.min_group_5h_remaining_pct > 0 && rem5h <= rules.min_group_5h_remaining_pct) {
+    reasons.push(`⚡ 家庭组 5h 额度池仅剩 ${rem5h}%（低于预警线 ${rules.min_group_5h_remaining_pct}%）`);
+  }
+  if (remWk !== null && rules.min_group_weekly_remaining_pct > 0 && remWk <= rules.min_group_weekly_remaining_pct) {
+    reasons.push(`📅 家庭组周额度池仅剩 ${remWk}%（低于预警线 ${rules.min_group_weekly_remaining_pct}%）`);
+  }
+
+  for (const m of members) {
+    const hits = [];
+    if (rules.max_member_5h_tokens > 0 && m.tokens_5h >= rules.max_member_5h_tokens) {
+      hits.push(`5h 消耗 ${m.tokens_5h.toLocaleString()} tokens（超限 ${rules.max_member_5h_tokens.toLocaleString()}）`);
+    }
+    if (rules.max_member_7d_tokens > 0 && m.tokens_7d >= rules.max_member_7d_tokens) {
+      hits.push(`周消耗 ${m.tokens_7d.toLocaleString()} tokens（超限 ${rules.max_member_7d_tokens.toLocaleString()}）`);
+    }
+    if (rules.max_member_5h_share_pct > 0 && members.length >= 2 && total5h > 50000 && m.share_5h_pct >= rules.max_member_5h_share_pct) {
+      hits.push(`5h 占比 ${m.share_5h_pct}%（超限 ${rules.max_member_5h_share_pct}%）`);
+    }
+    if (rules.max_member_7d_share_pct > 0 && members.length >= 2 && total7d > 200000 && m.share_7d_pct >= rules.max_member_7d_share_pct) {
+      hits.push(`周占比 ${m.share_7d_pct}%（超限 ${rules.max_member_7d_share_pct}%）`);
+    }
+    if (hits.length > 0) {
+      exceeded.push({ member_id: m.member_id, display_name: m.display_name, hits });
+      reasons.push(`👤 ${m.display_name}：${hits.join('；')}`);
+    }
+  }
+
+  const lines = [
+    `🛰️ 家庭组 [${groupId}] 额度播报`,
+    `• 官方剩余：5h 池 ${rem5h !== null ? rem5h + '%' : '待同步'} ｜ 周池 ${remWk !== null ? remWk + '%' : '待同步'}`
+  ];
+  if (reasons.length > 0) {
+    lines.push('• 超标/预警：', ...reasons.map(x => `  - ${x}`));
+  } else {
+    lines.push('• 当前全员用量正常，未触发超标阈值。');
+  }
+
+  return {
+    group_id: groupId,
+    checked_at: now,
+    should_notify: reasons.length > 0,
+    family_pools: {
+      pool_5h: { remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, updated_at: grp.official_5h_updated_at || null, group_tokens_5h: total5h },
+      pool_weekly: { remaining_pct: remWk, reset_time: grp.official_weekly_reset_time || null, updated_at: grp.official_weekly_updated_at || null, group_tokens_7d: total7d }
+    },
+    rules,
+    members,
+    exceeded,
+    reasons,
+    notify_message: lines.join('\n')
+  };
+}
+
+async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
+  if (!officialQuotas || typeof officialQuotas !== 'object') return;
+  db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, created_at) VALUES (?, ?, ?)`).run(groupId, groupId, ts);
+
+  const p5 = officialQuotas.pool_5h;
+  const pWk = officialQuotas.pool_weekly;
+  const rem5h = p5 && Number.isFinite(Number(p5.remaining_pct)) ? Math.max(0, Math.min(100, Number(p5.remaining_pct))) : null;
+  const remWk = pWk && Number.isFinite(Number(pWk.remaining_pct)) ? Math.max(0, Math.min(100, Number(pWk.remaining_pct))) : null;
+  const poolsJson = Array.isArray(officialQuotas.pools) ? JSON.stringify(officialQuotas.pools.slice(0, 12)) : null;
+
+  if (rem5h !== null) {
+    db.prepare(`
+      UPDATE groups SET official_5h_remaining_pct = ?, official_5h_reset_time = ?, official_5h_updated_at = ?
+      WHERE group_id = ?
+    `).run(rem5h, p5.reset_time ? String(p5.reset_time) : null, ts, groupId);
+  }
+  if (remWk !== null) {
+    db.prepare(`
+      UPDATE groups SET official_weekly_remaining_pct = ?, official_weekly_reset_time = ?, official_weekly_updated_at = ?,
+        last_official_remaining_pct = ?, last_official_checked_at = ?
+      WHERE group_id = ?
+    `).run(remWk, pWk.reset_time ? String(pWk.reset_time) : null, ts, remWk, ts, groupId);
+  }
+  if (poolsJson) {
+    db.prepare(`UPDATE groups SET official_pools_json = ? WHERE group_id = ?`).run(poolsJson, groupId);
   }
 }
 
@@ -296,9 +458,10 @@ async function readBody(req) {
   }
 }
 
-function requireSuperAdmin(req) {
+function requireSuperAdmin(req, url = null) {
   const auth = req.headers.authorization || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  let token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token && url) token = String(url.searchParams.get('key') || '').trim();
   if (!token) return false;
   return crypto.timingSafeEqual(
     Buffer.from(sha256(token), 'hex'),
@@ -545,11 +708,68 @@ const server = http.createServer(async (req, res) => {
       }
 
       await trackDeviceAndDetectSharing({ member, deviceHash: topDeviceHash, seenAccountCount, accountSwitches24h, ts });
+      if (body.official_quotas) {
+        await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
+      }
+
+      const museEval = buildMuseEvaluation(member.group_id);
+      if (museEval.should_notify) {
+        for (const ex of museEval.exceeded) {
+          await emitAlert({
+            group_id: member.group_id,
+            member_id: ex.member_id,
+            alert_type: 'QUOTA_THRESHOLD_EXCEEDED',
+            severity: 'warn',
+            message: `${ex.display_name} 触发额度提醒：${ex.hits.join('；')}`,
+            detail: { hits: ex.hits, notify_message: museEval.notify_message }
+          });
+        }
+      }
+
       return sendJson(res, 200, { ok: true, accepted_buckets: accepted });
     }
 
-    if (!requireSuperAdmin(req)) {
+    if (!requireSuperAdmin(req, url)) {
       return sendJson(res, 401, { error: 'ADMIN_UNAUTHORIZED' });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/muse/status') {
+      const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
+      return sendJson(res, 200, buildMuseEvaluation(groupId));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/rules') {
+      const body = await readBody(req);
+      const groupId = sanitizeIdent(body.group_id, 'my-family');
+      const ts = nowSec();
+      db.prepare(`
+        INSERT INTO group_rules (
+          group_id, max_member_5h_share_pct, max_member_7d_share_pct,
+          max_member_5h_tokens, max_member_7d_tokens,
+          min_group_5h_remaining_pct, min_group_weekly_remaining_pct,
+          webhook_url, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(group_id) DO UPDATE SET
+          max_member_5h_share_pct = excluded.max_member_5h_share_pct,
+          max_member_7d_share_pct = excluded.max_member_7d_share_pct,
+          max_member_5h_tokens = excluded.max_member_5h_tokens,
+          max_member_7d_tokens = excluded.max_member_7d_tokens,
+          min_group_5h_remaining_pct = excluded.min_group_5h_remaining_pct,
+          min_group_weekly_remaining_pct = excluded.min_group_weekly_remaining_pct,
+          webhook_url = excluded.webhook_url,
+          updated_at = excluded.updated_at
+      `).run(
+        groupId,
+        Math.max(0, Math.min(100, Number(body.max_member_5h_share_pct || 0))),
+        Math.max(0, Math.min(100, Number(body.max_member_7d_share_pct || 0))),
+        safeNonNegInt(body.max_member_5h_tokens),
+        safeNonNegInt(body.max_member_7d_tokens),
+        Math.max(0, Math.min(100, Number(body.min_group_5h_remaining_pct ?? 20))),
+        Math.max(0, Math.min(100, Number(body.min_group_weekly_remaining_pct ?? 20))),
+        String(body.webhook_url || '').trim().slice(0, 500),
+        ts
+      );
+      return sendJson(res, 200, { ok: true, rules: getGroupRules(groupId) });
     }
 
     if (req.method === 'POST' && url.pathname === '/admin/members') {
@@ -829,10 +1049,41 @@ const server = http.createServer(async (req, res) => {
       const est5h = getPoolEstimate(groupId, '5h', latest5h, cumUnitsAll);
       const estWeekly = getPoolEstimate(groupId, 'weekly', latestWeekly, cumUnitsAll);
 
+      // 优先使用插件从反重力 Language Server 自动同步上来的官方真实剩余 %
+      if (groupInfo && groupInfo.official_5h_remaining_pct !== null && groupInfo.official_5h_remaining_pct !== undefined) {
+        const pluginTs = Number(groupInfo.official_5h_updated_at || 0);
+        if (!est5h.checked_at || pluginTs >= est5h.checked_at) {
+          const rem = Number(groupInfo.official_5h_remaining_pct);
+          est5h.remaining_pct = rem;
+          est5h.estimated_remaining_pct = rem;
+          est5h.used_pct = Number((100 - rem).toFixed(1));
+          est5h.checked_at = pluginTs;
+          est5h.reset_time = groupInfo.official_5h_reset_time || null;
+          est5h.source = 'plugin_live';
+        }
+      }
+      if (groupInfo && groupInfo.official_weekly_remaining_pct !== null && groupInfo.official_weekly_remaining_pct !== undefined) {
+        const pluginTs = Number(groupInfo.official_weekly_updated_at || 0);
+        if (!estWeekly.checked_at || pluginTs >= estWeekly.checked_at) {
+          const rem = Number(groupInfo.official_weekly_remaining_pct);
+          estWeekly.remaining_pct = rem;
+          estWeekly.estimated_remaining_pct = rem;
+          estWeekly.used_pct = Number((100 - rem).toFixed(1));
+          estWeekly.checked_at = pluginTs;
+          estWeekly.reset_time = groupInfo.official_weekly_reset_time || null;
+          estWeekly.source = 'plugin_live';
+        }
+      }
+
+      let officialPools = [];
+      if (groupInfo && groupInfo.official_pools_json) {
+        try { officialPools = JSON.parse(groupInfo.official_pools_json); } catch {}
+      }
+
       const leaderboard = rawLeaderboard.map(m => {
-        const share5h = totalUnits5h > 0 ? Number((Number(m.units_5h || 0) / totalUnits5h * 100).toFixed(1)) : 0;
-        const share7d = totalUnits7d > 0 ? Number((Number(m.units_7d || 0) / totalUnits7d * 100).toFixed(1)) : 0;
-        const shareWin = totalUnitsWin > 0 ? Number((Number(m.weighted_units || 0) / totalUnitsWin * 100).toFixed(1)) : 0;
+        const share5h = totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0;
+        const share7d = totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0;
+        const shareWin = totalTokensWin > 0 ? Number((Number(m.total_tokens || 0) / totalTokensWin * 100).toFixed(1)) : 0;
         return {
           ...m,
           share_5h_pct: share5h,
@@ -875,6 +1126,7 @@ const server = http.createServer(async (req, res) => {
         group_id: groupId,
         window_hours: hours,
         group_info: groupInfo,
+        rules: getGroupRules(groupId),
         family_pools: {
           pool_5h: {
             ...est5h,
@@ -885,7 +1137,8 @@ const server = http.createServer(async (req, res) => {
             ...estWeekly,
             group_units_7d: Number(totalUnits7d.toFixed(2)),
             group_tokens_7d: totalTokens7d
-          }
+          },
+          official_pools: officialPools
         },
         pool_summary: {
           total_units_5h: Number(totalUnits5h.toFixed(2)),
@@ -1058,11 +1311,11 @@ const server = http.createServer(async (req, res) => {
       for (const w of windows5h) {
         w.member_units = Number(w.member_units.toFixed(2));
         w.group_units = Number(w.group_units.toFixed(2));
-        w.share_pct = w.group_units > 0 ? Number((w.member_units / w.group_units * 100).toFixed(1)) : 0;
+        w.share_pct = w.group_tokens > 0 ? Number((w.member_tokens / w.group_tokens * 100).toFixed(1)) : 0;
       }
 
-      const activeSlices = windows5h.filter(w => w.member_units > 0);
-      const peakSlice = activeSlices.sort((a, b) => b.member_units - a.member_units)[0] || null;
+      const activeSlices = windows5h.filter(w => w.member_tokens > 0);
+      const peakSlice = activeSlices.sort((a, b) => b.member_tokens - a.member_tokens)[0] || null;
 
       let live5h = null;
       if (isToday) {
@@ -1075,14 +1328,14 @@ const server = http.createServer(async (req, res) => {
           FROM usage_buckets
           WHERE group_id = ? AND ts_bucket >= ?
         `).get(memberId, memberId, groupId, now - 5 * 3600);
-        const mu = Number(liveRows.m_units || 0);
-        const gu = Number(liveRows.g_units || 0);
+        const mt = Number(liveRows.m_tokens || 0);
+        const gt = Number(liveRows.g_tokens || 0);
         live5h = {
-          member_units: Number(mu.toFixed(2)),
-          member_tokens: Number(liveRows.m_tokens || 0),
-          group_units: Number(gu.toFixed(2)),
-          group_tokens: Number(liveRows.g_tokens || 0),
-          share_pct: gu > 0 ? Number((mu / gu * 100).toFixed(1)) : 0
+          member_units: Number(Number(liveRows.m_units || 0).toFixed(2)),
+          member_tokens: mt,
+          group_units: Number(Number(liveRows.g_units || 0).toFixed(2)),
+          group_tokens: gt,
+          share_pct: gt > 0 ? Number((mt / gt * 100).toFixed(1)) : 0
         };
       }
 
@@ -1098,6 +1351,8 @@ const server = http.createServer(async (req, res) => {
 
       const wmUnits = Number(weeklyRow.m_units || 0);
       const wgUnits = Number(weeklyRow.g_units || 0);
+      const wmTokens = Number(weeklyRow.m_tokens || 0);
+      const wgTokens = Number(weeklyRow.g_tokens || 0);
 
       // 3. Model x 4-tier thinking breakdown on selected date
       const rawModels = db.prepare(`
@@ -1198,16 +1453,16 @@ const server = http.createServer(async (req, res) => {
           member_tokens_day: memberDayTokens,
           group_units_day: Number(groupDayUnits.toFixed(2)),
           group_tokens_day: groupDayTokens,
-          day_share_pct: groupDayUnits > 0 ? Number((memberDayUnits / groupDayUnits * 100).toFixed(1)) : 0,
+          day_share_pct: groupDayTokens > 0 ? Number((memberDayTokens / groupDayTokens * 100).toFixed(1)) : 0,
           live_5h: live5h,
           peak_5h: peakSlice,
           windows_5h: windows5h.map(({ startSec, endSec, ...rest }) => rest),
           weekly_7d: {
             member_units: Number(wmUnits.toFixed(2)),
-            member_tokens: Number(weeklyRow.m_tokens || 0),
+            member_tokens: wmTokens,
             group_units: Number(wgUnits.toFixed(2)),
-            group_tokens: Number(weeklyRow.g_tokens || 0),
-            share_pct: wgUnits > 0 ? Number((wmUnits / wgUnits * 100).toFixed(1)) : 0
+            group_tokens: wgTokens,
+            share_pct: wgTokens > 0 ? Number((wmTokens / wgTokens * 100).toFixed(1)) : 0
           }
         },
         models_breakdown: modelsBreakdown
@@ -1249,5 +1504,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.4 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.5 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

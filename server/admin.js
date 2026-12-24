@@ -53,21 +53,23 @@ function renderPoolCard(prefix, pool, label) {
   const units = prefix === 'p5' ? pool.group_units_5h : pool.group_units_7d;
 
   if (pool.remaining_pct === null) {
-    remEl.innerHTML = `未校准 <small>全组已耗 ${fmtK(tokens)} tok</small>`;
+    remEl.innerHTML = `未校准 <small>全组已耗 ${fmtK(tokens)} tokens</small>`;
     barEl.style.width = '0%';
-    metaEl.textContent = `全组本周期累计 ${fmt(units)} 积分 · 点击右上角「校准剩余 %」录入官方余量`;
+    metaEl.textContent = `全组本周期累计消耗 ${fmt(tokens)} tokens · 点击右上角「校准剩余 %」录入官方余量`;
     return;
   }
 
   const showPct = pool.estimated_remaining_pct ?? pool.remaining_pct;
-  const isEst = pool.estimated_remaining_pct !== null && pool.estimated_remaining_pct !== pool.remaining_pct;
-  remEl.innerHTML = `${showPct}% <small>${isEst ? `估算(上次校准 ${pool.remaining_pct}%)` : '官方校准'}</small>`;
+  const isLive = pool.source === 'plugin_live';
+  const isEst = !isLive && pool.estimated_remaining_pct !== null && pool.estimated_remaining_pct !== pool.remaining_pct;
+  const tagText = isLive ? '插件实时同步' : (isEst ? `估算(校准 ${pool.remaining_pct}%)` : '官方校准');
+  remEl.innerHTML = `${showPct}% <small>${tagText}</small>`;
   barEl.className = 'fill ' + poolColorClass(showPct);
   barEl.style.width = Math.max(0, Math.min(100, showPct)) + '%';
 
-  const stText = pool.conservation_status ? ` · ${STATUS_MAP[pool.conservation_status] || pool.conservation_status}` : '';
-  const tsText = pool.checked_at ? new Date(pool.checked_at * 1000).toLocaleString() : '-';
-  metaEl.textContent = `${label}全组已耗 ${fmtK(tokens)} tokens (${fmt(units)} 积分)${stText} · 校准于 ${tsText}`;
+  const resetText = pool.reset_time ? ` · 重置 ${new Date(pool.reset_time).toLocaleString()}` : '';
+  const tsText = pool.checked_at ? new Date(pool.checked_at * 1000).toLocaleTimeString() : '-';
+  metaEl.textContent = `${label}全组已耗 ${fmtK(tokens)} tokens${resetText} · 更新于 ${tsText}`;
 }
 
 async function loadDashboard() {
@@ -124,12 +126,12 @@ function renderMemberGrid(members) {
       <div class="m-metric">
         <div class="m-metric-row"><span>⚡ 5h 周期已用</span><strong>${s5}%</strong></div>
         <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, s5)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_5h)} tok · ${fmt(m.units_5h)} 分${off5}</div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmt(m.tokens_5h)} tokens${off5}</div>
       </div>
       <div class="m-metric">
         <div class="m-metric-row"><span>📅 周额度已用</span><strong>${s7}%</strong></div>
         <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, s7)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_7d)} tok · ${fmt(m.units_7d)} 分${off7}</div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmt(m.tokens_7d)} tokens${off7}</div>
       </div>
       ${risks.length ? `<div class="risk-row">${risks.join('')}</div>` : ''}
     </div>`;
@@ -203,7 +205,7 @@ async function loadMemberDetail(memberId, month, date) {
   const main5h = day.live_5h || day.peak_5h;
   const label5h = day.live_5h ? '⚡ 当前实时 5h 占比' : (day.peak_5h ? `⚡ 当天峰值 5h 占比 (${day.peak_5h.label})` : '⚡ 当天 5h 周期占比');
   const pct5h = main5h ? main5h.share_pct : 0;
-  const sub5h = main5h ? `个人 ${fmtK(main5h.member_tokens)} / 全组 ${fmtK(main5h.group_tokens)} tok (${fmt(main5h.member_units)} 分)` : '当天暂无 5h 消耗记录';
+  const sub5h = main5h ? `个人 ${fmtK(main5h.member_tokens)} / 全组 ${fmtK(main5h.group_tokens)} tokens` : '当天暂无 5h 消耗记录';
 
   const wk = day.weekly_7d;
   document.getElementById('dailyRatioGrid').innerHTML = `
@@ -217,7 +219,7 @@ async function loadMemberDetail(memberId, month, date) {
       <div class="r-label">📅 截至当日 7 天周池占比</div>
       <div class="r-val" style="color:var(--purple)">${wk.share_pct}%</div>
       <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, wk.share_pct)}%"></div></div>
-      <div class="r-sub">个人 ${fmtK(wk.member_tokens)} / 全组 ${fmtK(wk.group_tokens)} tok (${fmt(wk.member_units)} 分)</div>
+      <div class="r-sub">个人 ${fmtK(wk.member_tokens)} / 全组 ${fmtK(wk.group_tokens)} tokens</div>
     </div>`;
 
   document.getElementById('slices5hRow').innerHTML = (day.windows_5h || []).map(w =>
@@ -243,7 +245,7 @@ async function loadMemberDetail(memberId, month, date) {
       return `<div class="model-card">
         <div class="model-head">
           <span class="model-name">${esc(m.model)}</span>
-          <span class="muted">合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求 · ${fmt(m.weighted_units)} 积分</span>
+          <span class="muted">合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求</span>
         </div>
         <table class="tier-table">
           <thead><tr><th>思考强度 (4档)</th><th>总 Tokens</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th></tr></thead>
@@ -266,7 +268,7 @@ async function openCalibrate(poolType) {
   });
   const d = await res.json();
   if (!res.ok) return alert(d.error || '校准失败');
-  alert(`校准成功 [${label}]！状态：${STATUS_MAP[d.conservation_status] || d.conservation_status}，全员相加新增 ${fmt(d.delta_units_since_last_check)} 积分`);
+  alert(`校准成功 [${label}]！状态：${STATUS_MAP[d.conservation_status] || d.conservation_status}，全员相加新增 ${fmt(d.delta_tokens_since_last_check)} tokens`);
   loadDashboard();
 }
 
@@ -275,10 +277,38 @@ function renderAuditDrawer(data) {
   document.getElementById('alertsList').innerHTML = al.length
     ? al.map(a => `<div class="alert-item"><div><strong>[${esc(a.alert_type)}]</strong> ${esc(a.message)}</div><span class="muted">${new Date(a.created_at * 1000).toLocaleString()}</span></div>`).join('')
     : '<div class="muted">当前无未读异常告警 ✅</div>';
+  if (data.rules) {
+    document.getElementById('r5hShare').value = data.rules.max_member_5h_share_pct || '';
+    document.getElementById('r7dShare').value = data.rules.max_member_7d_share_pct || '';
+    document.getElementById('rMin5h').value = data.rules.min_group_5h_remaining_pct ?? 20;
+    document.getElementById('rMin7d').value = data.rules.min_group_weekly_remaining_pct ?? 20;
+    document.getElementById('rWebhook').value = data.rules.webhook_url || '';
+  }
+  const gid = encodeURIComponent(grpInput.value.trim() || 'my-family');
+  document.getElementById('museApiHint').innerHTML =
+    `Muse 轮询接口：<code>${esc(location.origin)}/api/muse/status?group_id=${gid}&amp;key=${esc(keyInput.value.trim())}</code>`;
   const hist = (data.reconciliation && data.reconciliation.history) || [];
   document.getElementById('quotaHistory').innerHTML = hist.length
-    ? hist.map(h => `<div class="manage-row"><span>[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>${h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% / 全员+${fmt(h.delta_units)}分` : ''}</span><span>${STATUS_MAP[h.conservation_status] || h.conservation_status} · ${new Date(h.checked_at * 1000).toLocaleString()}</span></div>`).join('')
+    ? hist.map(h => `<div class="manage-row"><span>[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>${h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% / 全员+${fmtK(h.delta_tokens)} tokens` : ''}</span><span>${STATUS_MAP[h.conservation_status] || h.conservation_status} · ${new Date(h.checked_at * 1000).toLocaleString()}</span></div>`).join('')
     : '<div class="muted">暂无对账记录</div>';
+}
+
+async function saveRules() {
+  const group_id = grpInput.value.trim() || 'my-family';
+  const res = await fetch('/admin/rules', {
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({
+      group_id,
+      max_member_5h_share_pct: Number(document.getElementById('r5hShare').value || 0),
+      max_member_7d_share_pct: Number(document.getElementById('r7dShare').value || 0),
+      min_group_5h_remaining_pct: Number(document.getElementById('rMin5h').value || 0),
+      min_group_weekly_remaining_pct: Number(document.getElementById('rMin7d').value || 0),
+      webhook_url: document.getElementById('rWebhook').value.trim()
+    })
+  });
+  if (!res.ok) return alert('保存规则失败');
+  alert('Muse 群提醒规则已保存！');
+  loadDashboard();
 }
 
 function renderManageList(members) {
