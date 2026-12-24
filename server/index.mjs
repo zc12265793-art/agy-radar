@@ -114,7 +114,7 @@ db.exec(`
   );
 `);
 
-const DEFAULT_BILLING_START_AT = 1798041600; // 2026-12-24 00:00:00 UTC+8
+const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 
 for (const sql of [
   `ALTER TABLE groups ADD COLUMN last_official_total_tokens INTEGER DEFAULT 0`,
@@ -134,8 +134,8 @@ for (const sql of [
   try { db.exec(sql); } catch {}
 }
 
-// 确保现有家庭组生效起始时间不为空，并清理生效前的旧数据桶
-db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at <= 0`).run(DEFAULT_BILLING_START_AT);
+// 确保现有家庭组生效起始时间不早于最新默认起算点，并清理生效前的旧数据桶
+db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at < ?`).run(DEFAULT_BILLING_START_AT, DEFAULT_BILLING_START_AT);
 db.exec(`
   DELETE FROM usage_buckets
   WHERE EXISTS (
