@@ -22,6 +22,10 @@ const db = new DatabaseSync(path.join(DATA_DIR, 'radar.sqlite'));
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -32000;
+  PRAGMA wal_autocheckpoint = 1000;
   PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS groups (
@@ -134,6 +138,16 @@ for (const sql of [
   try { db.exec(sql); } catch {}
 }
 
+// 补齐高频查询复合索引，彻底消除全表扫描
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_ub_group_ts ON usage_buckets(group_id, ts_bucket);
+  CREATE INDEX IF NOT EXISTS idx_ub_group_member_ts ON usage_buckets(group_id, member_id, ts_bucket);
+  CREATE INDEX IF NOT EXISTS idx_md_group_dev_seen ON member_devices(group_id, device_hash, last_seen_at);
+  CREATE INDEX IF NOT EXISTS idx_qc_group_pool_ts ON quota_checks(group_id, pool_type, checked_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_alerts_group_res_ts ON alerts(group_id, resolved, alert_type, member_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_members_group_active ON members(group_id, active);
+`);
+
 // 确保现有家庭组生效起始时间不早于最新默认起算点，并清理生效前的旧数据桶
 db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at < ?`).run(DEFAULT_BILLING_START_AT, DEFAULT_BILLING_START_AT);
 db.exec(`
@@ -159,12 +173,81 @@ function normalizeTier(raw) {
   return 'unknown';
 }
 
-function classifyModelPool(model) {
-  const m = String(model || '').toLowerCase();
-  if (/claude|sonnet|opus|haiku|gpt|o1|o3|o4|codex|openai|anthropic/.test(m)) {
+function normalizePoolKey(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (/claude|sonnet|opus|haiku|anthropic|gpt|codex|openai|(?:^|[-_:/\s])o[134](?:$|[-_:/\s])/.test(s)) {
     return 'Claude & GPT';
   }
   return 'Gemini';
+}
+
+function classifyModelPool(model) {
+  return normalizePoolKey(model);
+}
+
+const rateLimitStore = new Map();
+function checkRateLimit(bucketKey, maxReq, windowMs = 60_000) {
+  const now = Date.now();
+  let arr = rateLimitStore.get(bucketKey);
+  if (!arr) {
+    arr = [];
+    rateLimitStore.set(bucketKey, arr);
+  }
+  while (arr.length && now - arr[0] > windowMs) arr.shift();
+  if (arr.length >= maxReq) return false;
+  arr.push(now);
+  if (rateLimitStore.size > 5000) {
+    for (const [k, v] of rateLimitStore) {
+      if (!v.length || now - v[v.length - 1] > windowMs) rateLimitStore.delete(k);
+    }
+  }
+  return true;
+}
+
+function validateSafeWebhookUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, value: '' };
+  if (s.length > 500) return { ok: false, error: 'Webhook URL 过长' };
+  let parsed;
+  try { parsed = new URL(s); } catch { return { ok: false, error: 'Webhook URL 格式非法' }; }
+  if (parsed.protocol !== 'https:') return { ok: false, error: 'Webhook 仅允许 https:// 协议' };
+  const h = parsed.hostname.toLowerCase();
+  if (
+    h === 'localhost' || h === '::1' || h === '[::1]' ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+    /^0\./.test(h) || h.endsWith('.local') || h.endsWith('.internal')
+  ) {
+    return { ok: false, error: 'Webhook 禁止指向本地或内网地址' };
+  }
+  return { ok: true, value: s };
+}
+
+const museEvalCooldown = new Map();
+function scheduleAsyncMuseEvaluation(groupId) {
+  const now = Date.now();
+  const last = museEvalCooldown.get(groupId) || 0;
+  if (now - last < 60_000) return;
+  museEvalCooldown.set(groupId, now);
+  setImmediate(async () => {
+    try {
+      const museEval = buildMuseEvaluation(groupId);
+      if (museEval.should_notify) {
+        for (const ex of museEval.exceeded) {
+          await emitAlert({
+            group_id: groupId,
+            member_id: ex.member_id,
+            alert_type: 'QUOTA_THRESHOLD_EXCEEDED',
+            severity: 'warn',
+            message: `${ex.display_name} 触发额度提醒：${ex.hits.join('；')}`,
+            detail: { hits: ex.hits, notify_message: museEval.notify_message }
+          });
+        }
+      }
+    } catch (e) {
+      console.error('[muse-eval-async]', e?.message || e);
+    }
+  });
 }
 
 function getPoolEstimate(groupId, poolType, latestCheck, currentCumUnits) {
@@ -301,18 +384,22 @@ async function emitAlert({ group_id, member_id = null, alert_type, severity = 'w
   const ruleRow = db.prepare(`SELECT webhook_url FROM group_rules WHERE group_id = ?`).get(group_id);
   const hook = (ruleRow && ruleRow.webhook_url) || WEBHOOK_URL;
   if (hook) {
-    fetch(hook, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source: 'agy-family-monitor',
-        group_id,
-        alert_type,
-        severity,
-        text: `🚨 [家庭组额度提醒] ${message}`,
-        detail
-      })
-    }).catch(() => {});
+    const chk = validateSafeWebhookUrl(hook);
+    if (chk.ok && chk.value) {
+      fetch(chk.value, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'agy-family-monitor',
+          group_id,
+          alert_type,
+          severity,
+          text: `🚨 [家庭组额度提醒] ${message}`,
+          detail
+        }),
+        signal: AbortSignal.timeout(5000)
+      }).catch(() => {});
+    }
   }
 }
 
@@ -349,7 +436,7 @@ function buildMuseEvaluation(groupId) {
       COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
       COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
     FROM members m
-    LEFT JOIN usage_buckets u ON m.member_id = u.member_id AND u.ts_bucket >= ?
+    LEFT JOIN usage_buckets u ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
     WHERE m.group_id = ? AND m.active = 1
     GROUP BY m.member_id
     ORDER BY tokens_7d DESC, tokens_5h DESC
@@ -496,29 +583,54 @@ function buildMuseEvaluation(groupId) {
 
 async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
   if (!officialQuotas || typeof officialQuotas !== 'object') return;
-  db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, created_at) VALUES (?, ?, ?)`).run(groupId, groupId, ts);
+  db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)`).run(groupId, groupId, DEFAULT_BILLING_START_AT, ts);
 
+  const clampPct = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Math.min(100, Number(v))) : null);
+  const cleanIso = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 64) : null);
+
+  let cleanPools = [];
+  if (Array.isArray(officialQuotas.pools)) {
+    const merged = new Map();
+    for (const raw of officialQuotas.pools.slice(0, 12)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const pk = normalizePoolKey(raw.pool_key || raw.poolKey || '');
+      const item = {
+        pool_key: pk,
+        remaining_pct: clampPct(raw.remaining_pct),
+        reset_time: cleanIso(raw.reset_time),
+        weekly_remaining_pct: clampPct(raw.weekly_remaining_pct),
+        weekly_reset_time: cleanIso(raw.weekly_reset_time)
+      };
+      if (item.remaining_pct !== null || item.weekly_remaining_pct !== null) {
+        merged.set(pk, item);
+      }
+    }
+    cleanPools = [...merged.values()];
+  }
+
+  const gemPool = cleanPools.find(p => p.pool_key === 'Gemini');
   const p5 = officialQuotas.pool_5h;
   const pWk = officialQuotas.pool_weekly;
-  const rem5h = p5 && Number.isFinite(Number(p5.remaining_pct)) ? Math.max(0, Math.min(100, Number(p5.remaining_pct))) : null;
-  const remWk = pWk && Number.isFinite(Number(pWk.remaining_pct)) ? Math.max(0, Math.min(100, Number(pWk.remaining_pct))) : null;
-  const poolsJson = Array.isArray(officialQuotas.pools) ? JSON.stringify(officialQuotas.pools.slice(0, 12)) : null;
+  const rem5h = gemPool ? gemPool.remaining_pct : (p5 && normalizePoolKey(p5.pool_name || 'Gemini') === 'Gemini' ? clampPct(p5.remaining_pct) : null);
+  const reset5h = gemPool ? gemPool.reset_time : cleanIso(p5?.reset_time);
+  const remWk = gemPool ? gemPool.weekly_remaining_pct : (pWk && normalizePoolKey(pWk.pool_name || 'Gemini') === 'Gemini' ? clampPct(pWk.remaining_pct) : null);
+  const resetWk = gemPool ? gemPool.weekly_reset_time : cleanIso(pWk?.reset_time);
 
   if (rem5h !== null) {
     db.prepare(`
       UPDATE groups SET official_5h_remaining_pct = ?, official_5h_reset_time = ?, official_5h_updated_at = ?
       WHERE group_id = ?
-    `).run(rem5h, p5.reset_time ? String(p5.reset_time) : null, ts, groupId);
+    `).run(rem5h, reset5h, ts, groupId);
   }
   if (remWk !== null) {
     db.prepare(`
       UPDATE groups SET official_weekly_remaining_pct = ?, official_weekly_reset_time = ?, official_weekly_updated_at = ?,
         last_official_remaining_pct = ?, last_official_checked_at = ?
       WHERE group_id = ?
-    `).run(remWk, pWk.reset_time ? String(pWk.reset_time) : null, ts, remWk, ts, groupId);
+    `).run(remWk, resetWk, ts, remWk, ts, groupId);
   }
-  if (poolsJson) {
-    db.prepare(`UPDATE groups SET official_pools_json = ? WHERE group_id = ?`).run(poolsJson, groupId);
+  if (cleanPools.length > 0) {
+    db.prepare(`UPDATE groups SET official_pools_json = ? WHERE group_id = ?`).run(JSON.stringify(cleanPools), groupId);
   }
 }
 
@@ -553,10 +665,10 @@ async function readBody(req) {
   }
 }
 
-function requireSuperAdmin(req, url = null) {
+function requireSuperAdmin(req, url = null, allowQueryKey = false) {
   const auth = req.headers.authorization || '';
   let token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  if (!token && url) token = String(url.searchParams.get('key') || '').trim();
+  if (!token && allowQueryKey && url) token = String(url.searchParams.get('key') || '').trim();
   if (!token) return false;
   return crypto.timingSafeEqual(
     Buffer.from(sha256(token), 'hex'),
@@ -738,6 +850,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { error: 'ACCOUNT_HASH_MISMATCH' });
       }
 
+      if (!checkRateLimit(`ingest:${member.member_id}`, 20, 60_000)) {
+        return sendJson(res, 429, { error: 'RATE_LIMITED' });
+      }
+
       const upsertStmt = db.prepare(`
         INSERT INTO usage_buckets (
           group_id, member_id, device_hash, ts_bucket, model, thinking_tier, tier_source,
@@ -745,16 +861,24 @@ const server = http.createServer(async (req, res) => {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(group_id, member_id, device_hash, ts_bucket, model, thinking_tier)
         DO UPDATE SET
-          input_tokens = MAX(usage_buckets.input_tokens, excluded.input_tokens),
-          output_tokens = MAX(usage_buckets.output_tokens, excluded.output_tokens),
-          thinking_tokens = MAX(usage_buckets.thinking_tokens, excluded.thinking_tokens),
-          cache_read_tokens = MAX(usage_buckets.cache_read_tokens, excluded.cache_read_tokens),
-          weighted_units = MAX(usage_buckets.weighted_units, excluded.weighted_units),
-          request_count = MAX(usage_buckets.request_count, excluded.request_count),
+          input_tokens = excluded.input_tokens,
+          output_tokens = excluded.output_tokens,
+          thinking_tokens = excluded.thinking_tokens,
+          cache_read_tokens = excluded.cache_read_tokens,
+          weighted_units = excluded.weighted_units,
+          request_count = excluded.request_count,
+          tier_source = excluded.tier_source,
           updated_at = excluded.updated_at
+        WHERE excluded.request_count > usage_buckets.request_count
+           OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens)
+              > (usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens)
+           OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens
+               = usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens
+               AND excluded.cache_read_tokens > usage_buckets.cache_read_tokens)
       `);
 
       const billingStart = getGroupBillingStartAt(member.group_id);
+      const billingStartBucket = Math.floor(billingStart / 300) * 300;
       let accepted = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -769,7 +893,7 @@ const server = http.createServer(async (req, res) => {
           const rawTs = Number(b.ts_bucket);
           if (!Number.isFinite(rawTs) || rawTs <= 0 || rawTs > ts + 600) continue;
           const alignedBucket = Math.floor(rawTs / 300) * 300;
-          if (alignedBucket < billingStart) continue;
+          if (alignedBucket < billingStartBucket) continue;
 
           const tier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
           const model = sanitizeIdent(b.model, 'unknown');
@@ -811,25 +935,28 @@ const server = http.createServer(async (req, res) => {
         await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
       }
 
-      const museEval = buildMuseEvaluation(member.group_id);
-      if (museEval.should_notify) {
-        for (const ex of museEval.exceeded) {
-          await emitAlert({
-            group_id: member.group_id,
-            member_id: ex.member_id,
-            alert_type: 'QUOTA_THRESHOLD_EXCEEDED',
-            severity: 'warn',
-            message: `${ex.display_name} 触发额度提醒：${ex.hits.join('；')}`,
-            detail: { hits: ex.hits, notify_message: museEval.notify_message }
-          });
-        }
-      }
+      // 将全组预警计算从 ingest 热路径异步节流剥离，绝不阻塞客户端响应
+      scheduleAsyncMuseEvaluation(member.group_id);
 
       return sendJson(res, 200, { ok: true, accepted_buckets: accepted });
     }
 
-    if (!requireSuperAdmin(req, url)) {
+    // 仅 /api/muse/* 只读监控口子允许 ?key= 直连，所有 /admin/* 强制走 Authorization: Bearer
+    const isMuseReadPath = req.method === 'GET' && (url.pathname === '/api/muse/status' || url.pathname === '/api/muse/brief');
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+
+    if (!requireSuperAdmin(req, url, isMuseReadPath)) {
+      if (!checkRateLimit(`authfail:${clientIp}`, 15, 60_000)) {
+        return sendJson(res, 429, { error: 'TOO_MANY_AUTH_FAILURES' });
+      }
       return sendJson(res, 401, { error: 'ADMIN_UNAUTHORIZED' });
+    }
+
+    if (req.method === 'POST' && url.pathname.startsWith('/admin/')) {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return sendJson(res, 415, { error: 'CONTENT_TYPE_JSON_REQUIRED' });
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/muse/status') {
@@ -851,6 +978,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/admin/rules') {
       const body = await readBody(req);
       const groupId = sanitizeIdent(body.group_id, 'my-family');
+      const hookCheck = validateSafeWebhookUrl(body.webhook_url);
+      if (!hookCheck.ok) {
+        return sendJson(res, 400, { error: hookCheck.error });
+      }
       const ts = nowSec();
       db.prepare(`
         INSERT INTO group_rules (
@@ -876,7 +1007,7 @@ const server = http.createServer(async (req, res) => {
         safeNonNegInt(body.max_member_7d_tokens),
         Math.max(0, Math.min(100, Number(body.min_group_5h_remaining_pct ?? 20))),
         Math.max(0, Math.min(100, Number(body.min_group_weekly_remaining_pct ?? 20))),
-        String(body.webhook_url || '').trim().slice(0, 500),
+        hookCheck.value,
         ts
       );
       return sendJson(res, 200, { ok: true, rules: getGroupRules(groupId) });
@@ -890,6 +1021,11 @@ const server = http.createServer(async (req, res) => {
 
       if (!displayName || !emailOrHash) {
         return sendJson(res, 400, { error: 'display_name 与 email_or_hash 必填' });
+      }
+      const isValidHash = /^[a-f0-9]{64}$/.test(emailOrHash);
+      const isValidEmail = /^[a-z0-9._+-]{1,64}@[a-z0-9.-]{1,128}\.[a-z]{2,32}$/.test(emailOrHash);
+      if (!isValidHash && !isValidEmail) {
+        return sendJson(res, 400, { error: '请填写合法的 Google 邮箱或 64 位 SHA-256 哈希' });
       }
 
       const accountHash = /^[a-f0-9]{64}$/.test(emailOrHash) ? emailOrHash : sha256(emailOrHash);
@@ -1106,7 +1242,7 @@ const server = http.createServer(async (req, res) => {
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
         FROM members m
         LEFT JOIN usage_buckets u
-          ON m.member_id = u.member_id AND u.ts_bucket >= ?
+          ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
         WHERE m.group_id = ?
         GROUP BY m.member_id
         ORDER BY m.active DESC, units_7d DESC, units_5h DESC, total_tokens DESC
@@ -1363,15 +1499,19 @@ const server = http.createServer(async (req, res) => {
 
       const now = nowSec();
       const billingStart = getGroupBillingStartAt(groupId);
+      const poolFilterRaw = String(url.searchParams.get('pool') || 'all').trim();
+      const poolFilter = (poolFilterRaw === 'Gemini' || poolFilterRaw === 'Claude & GPT') ? poolFilterRaw : 'all';
+      const matchPool = (modelName) => poolFilter === 'all' || classifyModelPool(modelName) === poolFilter;
       const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
       const monthRange = parseMonthRange(url.searchParams.get('month'), tzOffsetMin, now);
 
-      // 1. Monthly overview & daily series for this member (clamped by billingStart)
+      // 1. Monthly overview & daily series for this member (clamped by billingStart & optional pool filter)
       const monthRows = db.prepare(`
-        SELECT ts_bucket, input_tokens, output_tokens, thinking_tokens, cache_read_tokens, weighted_units, request_count
+        SELECT ts_bucket, model, input_tokens, output_tokens, thinking_tokens, cache_read_tokens, weighted_units, request_count
         FROM usage_buckets
         WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, memberId, Math.max(monthRange.startSec, billingStart), monthRange.endSec);
+      `).all(groupId, memberId, Math.max(monthRange.startSec, billingStart), monthRange.endSec)
+        .filter(r => matchPool(r.model));
 
       const dayMap = new Map();
       for (let d = 1; d <= monthRange.daysInMonth; d++) {
@@ -1453,12 +1593,13 @@ const server = http.createServer(async (req, res) => {
       const dayEffectiveStart = Math.max(dateRange.startSec, billingStart);
 
       const dayGroupRows = db.prepare(`
-        SELECT member_id, ts_bucket,
+        SELECT member_id, model, ts_bucket,
           (input_tokens + output_tokens + thinking_tokens) AS total_tokens,
           weighted_units
         FROM usage_buckets
         WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, dayEffectiveStart, dateRange.endSec);
+      `).all(groupId, dayEffectiveStart, dateRange.endSec)
+        .filter(r => matchPool(r.model));
 
       const sliceDefs = [
         { label: '00:00-05:00', startH: 0, endH: 5 },
@@ -1515,42 +1656,41 @@ const server = http.createServer(async (req, res) => {
 
       let live5h = null;
       if (isToday) {
-        const liveRows = db.prepare(`
-          SELECT
-            SUM(CASE WHEN member_id = ? THEN weighted_units ELSE 0 END) AS m_units,
-            SUM(CASE WHEN member_id = ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS m_tokens,
-            SUM(weighted_units) AS g_units,
-            SUM(input_tokens + output_tokens + thinking_tokens) AS g_tokens
+        const liveStart = Math.max(now - 5 * 3600, billingStart);
+        const liveRaw = db.prepare(`
+          SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot
           FROM usage_buckets
           WHERE group_id = ? AND ts_bucket >= ?
-        `).get(memberId, memberId, groupId, now - 5 * 3600);
-        const mt = Number(liveRows.m_tokens || 0);
-        const gt = Number(liveRows.g_tokens || 0);
+        `).all(groupId, liveStart).filter(r => matchPool(r.model));
+        let mt = 0, gt = 0, mu = 0, gu = 0;
+        for (const r of liveRaw) {
+          const t = Number(r.tot || 0), u = Number(r.weighted_units || 0);
+          gt += t; gu += u;
+          if (r.member_id === memberId) { mt += t; mu += u; }
+        }
         live5h = {
-          member_units: Number(Number(liveRows.m_units || 0).toFixed(2)),
+          member_units: Number(mu.toFixed(2)),
           member_tokens: mt,
-          group_units: Number(Number(liveRows.g_units || 0).toFixed(2)),
+          group_units: Number(gu.toFixed(2)),
           group_tokens: gt,
           share_pct: gt > 0 ? Number((mt / gt * 100).toFixed(1)) : 0
         };
       }
 
-      const weeklyRow = db.prepare(`
-        SELECT
-          SUM(CASE WHEN member_id = ? THEN weighted_units ELSE 0 END) AS m_units,
-          SUM(CASE WHEN member_id = ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS m_tokens,
-          SUM(weighted_units) AS g_units,
-          SUM(input_tokens + output_tokens + thinking_tokens) AS g_tokens
+      const weeklyRaw = db.prepare(`
+        SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot
         FROM usage_buckets
         WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).get(memberId, memberId, groupId, weeklyStart, effectiveEnd);
+      `).all(groupId, weeklyStart, effectiveEnd).filter(r => matchPool(r.model));
 
-      const wmUnits = Number(weeklyRow.m_units || 0);
-      const wgUnits = Number(weeklyRow.g_units || 0);
-      const wmTokens = Number(weeklyRow.m_tokens || 0);
-      const wgTokens = Number(weeklyRow.g_tokens || 0);
+      let wmUnits = 0, wgUnits = 0, wmTokens = 0, wgTokens = 0;
+      for (const r of weeklyRaw) {
+        const t = Number(r.tot || 0), u = Number(r.weighted_units || 0);
+        wgTokens += t; wgUnits += u;
+        if (r.member_id === memberId) { wmTokens += t; wmUnits += u; }
+      }
 
-      // 3. Model x 4-tier thinking breakdown on selected date
+      // 3. Model x thinking tier breakdown on selected date
       const rawModels = db.prepare(`
         SELECT
           model,
@@ -1570,7 +1710,8 @@ const server = http.createServer(async (req, res) => {
         WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
         GROUP BY model, tier
         ORDER BY SUM(input_tokens + output_tokens + thinking_tokens) DESC
-      `).all(groupId, memberId, dayEffectiveStart, dateRange.endSec);
+      `).all(groupId, memberId, dayEffectiveStart, dateRange.endSec)
+        .filter(r => matchPool(r.model));
 
       const tierOrder = ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'];
       const modelGroupMap = new Map();
@@ -1618,7 +1759,7 @@ const server = http.createServer(async (req, res) => {
           cache_read_tokens: m.cache_read_tokens,
           weighted_units: m.weighted_units,
           requests: m.requests,
-          tiers: ['xhigh', 'high', 'medium', 'low', 'none'].map(t => m.tiers_map[t] || {
+          tiers: ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'].map(t => m.tiers_map[t] || {
             tier: t,
             requests: 0,
             input_tokens: 0,
@@ -1632,6 +1773,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         group_id: groupId,
+        pool_filter: poolFilter,
         member: {
           member_id: member.member_id,
           display_name: member.display_name,
@@ -1671,9 +1813,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, err.statusCode, { error: err.message });
     }
     console.error(err);
-    return sendJson(res, 500, { error: 'INTERNAL_ERROR', message: err.message });
+    return sendJson(res, 500, { error: 'INTERNAL_ERROR' });
   }
 });
+
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
+server.keepAliveTimeout = 5_000;
 
 setInterval(() => {
   const ts = nowSec();
@@ -1700,5 +1846,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.6 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.7 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

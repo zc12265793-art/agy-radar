@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v0.6 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=0.6.0" />
+  <title>agy-radar v0.7 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=0.7.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,8 +13,8 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v0.6</small></h1>
-          <div class="sub">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
+          <h1>agy-radar <small>v0.7</small></h1>
+          <div class="sub" id="syncBanner">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
         </div>
       </div>
       <div class="controls">
@@ -48,10 +48,15 @@
       <div class="detail-head">
         <h2>🔍 <span id="dMemberName">-</span> · 用量下钻详情</h2>
         <div class="controls">
+          <select id="poolFilter" onchange="onPoolFilterChange()" title="按额度池筛选">
+            <option value="all">全部模型池</option>
+            <option value="Gemini">💎 仅 Gemini 池</option>
+            <option value="Claude & GPT">🟠 仅 Claude & GPT 池</option>
+          </select>
           <input type="month" id="monthPicker" onchange="onMonthChange()" title="按月查看" />
           <button class="btn xs ghost" onclick="shiftDay(-1)" title="前一天">‹</button>
           <input type="date" id="datePicker" onchange="onDateChange()" title="精确到天查看" />
-          <button class="btn xs ghost" onclick="shiftDay(1)" title="后一天">›</button>
+          <button class="btn xs ghost" id="nextDayBtn" onclick="shiftDay(1)" title="后一天">›</button>
           <button class="btn xs ghost" onclick="jumpToday()">今天</button>
           <button class="btn xs ghost" onclick="closeDetail()">收起</button>
         </div>
@@ -80,13 +85,13 @@
       <!-- 3.3 当天模型 × 4 档思考强度（Low / Medium / High / XHigh） -->
       <div class="subcard">
         <div class="subcard-head">
-          <h3>🧠 模型 × 4 档思考强度 Token 消耗</h3>
+          <h3>🧠 模型 × 思考强度分布 Token 消耗</h3>
           <div class="legend">
             <span class="lg-dot t-low">Low</span>
             <span class="lg-dot t-med">Medium</span>
             <span class="lg-dot t-high">High</span>
             <span class="lg-dot t-xhigh">XHigh</span>
-            <span class="lg-dot t-none">无思考</span>
+            <span class="lg-dot t-none">无思考/未知</span>
           </div>
         </div>
         <div id="modelsList"></div>
@@ -139,6 +144,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=0.6.0"></script>
+  <script src="/admin/admin.js?v=0.7.0"></script>
 </body>
 </html>

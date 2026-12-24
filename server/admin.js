@@ -14,10 +14,16 @@ const grpInput = document.getElementById('groupId');
 keyInput.value = sessionStorage.getItem('radar_admin_key') || '';
 grpInput.value = sessionStorage.getItem('radar_group_id') || 'my-family';
 
+const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const localYM = (d = new Date()) => localYMD(d).slice(0, 7);
+
 let selectedMemberId = null;
-let selectedMonth = new Date().toISOString().slice(0, 7);
+let selectedMonth = localYM();
 let selectedDate = '';
+let selectedPool = 'all';
 let lastDashData = null;
+let lastDashFetchMs = 0;
+let detailAbortCtrl = null;
 
 function headers() {
   sessionStorage.setItem('radar_admin_key', keyInput.value.trim());
@@ -89,31 +95,43 @@ function renderOfficialPools(familyPools) {
   }).join('');
 }
 
-async function loadDashboard() {
+async function loadDashboard({ silent = false } = {}) {
   const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
-  const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=168`, { headers: headers() });
-  if (!res.ok) return alert('鉴权失败或服务异常: ' + res.status);
-  const data = await res.json();
-  lastDashData = data;
+  const banner = document.getElementById('syncBanner');
+  try {
+    const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=168`, { headers: headers() });
+    if (!res.ok) {
+      if (!silent) alert('鉴权失败或服务异常: ' + res.status);
+      else if (banner) banner.textContent = `⚠️ 同步异常 (HTTP ${res.status}) · 等待下次重试`;
+      return;
+    }
+    const data = await res.json();
+    lastDashData = data;
+    lastDashFetchMs = Date.now();
+    if (banner) banner.textContent = `上次刷新 ${new Date().toLocaleTimeString()} · 每 5 分钟自动同步`;
 
-  renderOfficialPools(data.family_pools);
+    renderOfficialPools(data.family_pools);
 
-  const repCnt = data.family_pools?.active_reported_members || 0;
-  const subHint = document.getElementById('memberSubHint');
-  if (subHint) {
-    subHint.textContent = repCnt <= 1
-      ? '当前仅 1 位成员接入插件，未接入小伙伴的消耗暂未拆分 · 点击卡片查看月/日/模型4档明细'
-      : `已有 ${repCnt} 位成员接入实时上报 · 点击任意成员卡片查看月/日/模型4档明细`;
-  }
+    const repCnt = data.family_pools?.active_reported_members || 0;
+    const subHint = document.getElementById('memberSubHint');
+    if (subHint) {
+      subHint.textContent = repCnt <= 1
+        ? '当前仅 1 位成员接入插件，未接入小伙伴的消耗暂未拆分 · 点击卡片查看月/日/模型4档明细'
+        : `已有 ${repCnt} 位成员接入实时上报 · 点击任意成员卡片查看月/日/模型4档明细`;
+    }
 
-  const alertBtn = document.getElementById('alertBtn');
-  alertBtn.textContent = data.alerts.length > 0 ? `🚨 告警 (${data.alerts.length}) & 对账` : '⚖️ 对账与告警';
-  renderAuditDrawer(data);
-  renderMemberGrid(data.leaderboard || [], data.family_pools?.official_pools || [], repCnt);
-  renderManageList(data.leaderboard || []);
+    const alertBtn = document.getElementById('alertBtn');
+    alertBtn.textContent = data.alerts.length > 0 ? `🚨 告警 (${data.alerts.length}) & 对账` : '⚖️ 对账与告警';
+    renderAuditDrawer(data);
+    renderMemberGrid(data.leaderboard || [], data.family_pools?.official_pools || [], repCnt);
+    renderManageList(data.leaderboard || []);
 
-  if (selectedMemberId && (data.leaderboard || []).some(m => m.member_id === selectedMemberId)) {
-    loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+    if (selectedMemberId && (data.leaderboard || []).some(m => m.member_id === selectedMemberId)) {
+      loadMemberDetail(selectedMemberId, selectedMonth, selectedDate, { silent });
+    }
+  } catch (err) {
+    if (!silent) alert('网络请求失败: ' + (err?.message || err));
+    else if (banner) banner.textContent = '⚠️ 离线或服务重启中 · 等待自动重连';
   }
 }
 
@@ -183,8 +201,13 @@ function closeDetail() {
   if (lastDashData) renderMemberGrid(lastDashData.leaderboard || [], lastDashData.family_pools?.official_pools || [], lastDashData.family_pools?.active_reported_members || 1);
 }
 
+function onPoolFilterChange() {
+  selectedPool = document.getElementById('poolFilter').value || 'all';
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+}
+
 function onMonthChange() {
-  selectedMonth = document.getElementById('monthPicker').value || new Date().toISOString().slice(0, 7);
+  selectedMonth = document.getElementById('monthPicker').value || localYM();
   selectedDate = '';
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, '');
 }
@@ -192,24 +215,26 @@ function onMonthChange() {
 function onDateChange() {
   const v = document.getElementById('datePicker').value;
   if (!v) return;
-  selectedDate = v;
-  selectedMonth = v.slice(0, 7);
+  const today = localYMD();
+  selectedDate = v > today ? today : v;
+  selectedMonth = selectedDate.slice(0, 7);
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
 }
 
 function shiftDay(delta) {
-  const baseStr = selectedDate || new Date().toISOString().slice(0, 10);
+  const today = localYMD();
+  const baseStr = selectedDate || today;
   const dt = new Date(baseStr + 'T12:00:00');
   dt.setDate(dt.getDate() + delta);
-  const next = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  const next = localYMD(dt);
+  if (next > today) return;
   selectedDate = next;
   selectedMonth = next.slice(0, 7);
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
 }
 
 function jumpToday() {
-  const now = new Date();
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const today = localYMD();
   selectedDate = today;
   selectedMonth = today.slice(0, 7);
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
@@ -221,19 +246,37 @@ function selectDay(dateStr) {
   if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, dateStr);
 }
 
-async function loadMemberDetail(memberId, month, date) {
+async function loadMemberDetail(memberId, month, date, { silent = false } = {}) {
+  if (detailAbortCtrl) detailAbortCtrl.abort();
+  detailAbortCtrl = new AbortController();
   const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
   const tzOffset = -new Date().getTimezoneOffset();
-  const qs = `group_id=${groupId}&member_id=${encodeURIComponent(memberId)}&month=${encodeURIComponent(month)}&date=${encodeURIComponent(date)}&tz_offset=${tzOffset}`;
-  const res = await fetch(`/admin/member-detail?${qs}`, { headers: headers() });
-  if (!res.ok) return alert('加载成员详情失败: ' + res.status);
+  const qs = `group_id=${groupId}&member_id=${encodeURIComponent(memberId)}&month=${encodeURIComponent(month)}&date=${encodeURIComponent(date)}&pool=${encodeURIComponent(selectedPool)}&tz_offset=${tzOffset}`;
+  let res;
+  try {
+    res = await fetch(`/admin/member-detail?${qs}`, { headers: headers(), signal: detailAbortCtrl.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    if (!silent) alert('加载成员详情失败: ' + (err?.message || err));
+    return;
+  }
+  if (!res.ok) {
+    if (!silent) alert('加载成员详情失败: ' + res.status);
+    return;
+  }
   const d = await res.json();
 
+  const today = localYMD();
   selectedMonth = d.monthly.month;
   selectedDate = d.daily.date;
   document.getElementById('monthPicker').value = selectedMonth;
   const dp = document.getElementById('datePicker');
-  if (dp) dp.value = selectedDate;
+  if (dp) {
+    dp.max = today;
+    dp.value = selectedDate;
+  }
+  const nextBtn = document.getElementById('nextDayBtn');
+  if (nextBtn) nextBtn.disabled = selectedDate >= today;
   document.getElementById('dMemberName').textContent = d.member.display_name;
   document.getElementById('dMonthLabel').textContent = d.monthly.month;
   document.getElementById('dDateLabel').textContent = d.daily.date + (d.daily.is_today ? ' (今日)' : '');
@@ -286,15 +329,15 @@ async function loadMemberDetail(memberId, month, date) {
     `<div class="slice-chip"><div>${esc(w.label)}</div><strong>${w.share_pct}%</strong><div class="muted">${fmtK(w.member_tokens)} tok</div></div>`
   ).join('');
 
-  // 3. 模型 × 4 档思考强度明细
-  const TIER_LABEL = { xhigh: 'XHigh 超高', high: 'High 高', medium: 'Medium 中', low: 'Low 低', none: '无思考' };
+  // 3. 模型 × 思考强度明细（完整支持 4 档 + 无思考 + unknown 兜底）
+  const TIER_LABEL = { xhigh: 'XHigh 超高', high: 'High 高', medium: 'Medium 中', low: 'Low 低', none: '无思考', unknown: '未标注' };
   const modelsEl = document.getElementById('modelsList');
   if (!d.models_breakdown || !d.models_breakdown.length) {
     modelsEl.innerHTML = '<div class="muted">当天暂无模型消耗记录</div>';
   } else {
     modelsEl.innerHTML = d.models_breakdown.map(m => {
       const rows = m.tiers.filter(t => t.total_tokens > 0 || t.requests > 0).map(t => `<tr>
-        <td><span class="tier-pill tp-${t.tier}">${TIER_LABEL[t.tier] || t.tier}</span></td>
+        <td><span class="tier-pill tp-${t.tier === 'unknown' ? 'none' : t.tier}">${TIER_LABEL[t.tier] || t.tier}</span></td>
         <td><strong>${fmt(t.total_tokens)}</strong></td>
         <td>${fmt(t.input_tokens)}</td>
         <td>${fmt(t.output_tokens)}</td>
@@ -393,13 +436,16 @@ async function addMember() {
   if (!res.ok) return alert(d.error);
   const origin = location.origin;
   const repo = 'https://github.com/zc12265793-art/agy-family-monitor.git';
-  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("${email_or_hash}"))).Replace("-","").ToLower(); @{enabled=$true;server_url="${origin}";member_token="${d.member_token}";bound_account_hash=$h} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
-  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; h=$(printf '%s' "${email_or_hash}" | shasum -a 256 | awk '{print $1}'); printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${d.member_token}" "$h" > "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  const safeHash = /^[a-f0-9]{64}$/.test(d.allowed_account_hash || '') ? d.allowed_account_hash : '';
+  const safeTok = /^rdr_[a-f0-9]{48}$/.test(d.member_token || '') ? d.member_token : '';
+  if (!safeHash || !safeTok) return alert('服务端返回凭证格式异常');
+  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; @{enabled=$true;server_url="${origin}";member_token="${safeTok}";bound_account_hash="${safeHash}"} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${safeTok}" "${safeHash}" > "$HOME/.config/agy-family-monitor/config.json" && chmod 600 "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
   document.getElementById('inviteOut').innerHTML =
-    `<div class="muted" style="margin-top:6px;">专属成员 Token（也可手动填进插件右下角「🛰️ 家庭组同步」）：</div><code>${esc(d.member_token)}</code>` +
+    `<div class="muted" style="margin-top:6px;">专属成员 Token（零明文邮箱泄漏 · 已内置 SHA-256 哈希锁）：</div><code>${esc(safeTok)}</code>` +
     `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键安装新版插件并自动绑定：</div><code>${esc(winCmd)}</code>` +
     `<div class="muted" style="margin-top:8px;">macOS / Linux 一键安装新版插件并自动绑定：</div><code>${esc(unixCmd)}</code>`;
-  loadDashboard();
+  loadDashboard({ silent: true });
 }
 
 async function resolveAllAlerts() {
@@ -408,11 +454,13 @@ async function resolveAllAlerts() {
   loadDashboard();
 }
 
-if (keyInput.value) loadDashboard();
-// 网页看板每 5 分钟自动静默刷新一次
+if (keyInput.value) loadDashboard({ silent: true });
+// 网页看板每 5 分钟自动静默刷新一次（不弹 alert 打断）
 setInterval(() => {
-  if (keyInput.value.trim() && !document.hidden) loadDashboard();
+  if (keyInput.value.trim() && !document.hidden) loadDashboard({ silent: true });
 }, 5 * 60 * 1000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && keyInput.value.trim()) loadDashboard();
+  if (!document.hidden && keyInput.value.trim() && Date.now() - lastDashFetchMs > 30_000) {
+    loadDashboard({ silent: true });
+  }
 });
