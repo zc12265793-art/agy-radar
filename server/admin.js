@@ -207,6 +207,7 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
 
     const risks = [];
     if (Number(m.tamper_count_7d || 0) > 0) risks.push(`<span class="badge red">🛡️ 疑似篡改 ${m.tamper_count_7d}次</span>`);
+    if (Number(m.warn_count_7d || 0) > 0) risks.push(`<span class="badge amber">⚠️ 余量/时钟异常 ${m.warn_count_7d}次</span>`);
     if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
     if (Number(m.shared_host_peers || 0) >= 1) risks.push(`<span class="badge red">💻 同机双号</span>`);
     if (Number(m.last_seen_account_count || 1) >= 2) risks.push(`<span class="badge amber">🔀 切号${m.last_account_switches_24h || 0}次</span>`);
@@ -576,7 +577,7 @@ function renderManageList(members) {
         <button class="btn xs ghost" onclick="toggleQuotaTrust('${esc(m.member_id)}')" title="仅授信设备可更新全组官方 5h/周剩余 %">${isTrusted ? '取消授信' : '设为余量授信'}</button>
         <button class="btn xs ghost" onclick="allowReclaim('${esc(m.member_id)}')" title="换机或重装插件时开放一次自动认领">允许重领</button>
         <button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button>
-        <button class="btn xs" style="background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.45);color:#fca5a5;" onclick="deleteMember('${esc(m.member_id)}','${esc(m.display_name)}')">删除</button>
+        <button class="btn xs" style="background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.45);color:#fca5a5;" onclick="deleteMember('${esc(m.member_id)}')">删除</button>
       </div>
     </div>`;
   }).join('');
@@ -621,7 +622,9 @@ async function reissueMember(member_id) {
   loadDashboard({ silent: true });
 }
 
-async function deleteMember(member_id, name) {
+async function deleteMember(member_id) {
+  const target = (lastDashData?.leaderboard || []).find(x => x.member_id === member_id);
+  const name = target ? target.display_name : member_id;
   if (!confirm(`确定永久删除成员「${name}」及其所有上报记录吗？`)) return;
   const res = await fetch('/admin/members/delete', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id }) });
   if (!res.ok) return alert('删除失败');

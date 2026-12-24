@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || './data';
-const MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '0.2.0';
+const MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '1.4.0';
 const HEARTBEAT_TIMEOUT_SEC = Number(process.env.HEARTBEAT_TIMEOUT_SEC || 3600);
 const WEBHOOK_URL = process.env.WEBHOOK_URL || '';
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -152,6 +152,8 @@ db.exec(`
     pool_key TEXT NOT NULL,
     remaining_5h_pct REAL,
     remaining_weekly_pct REAL,
+    reset_5h_time TEXT,
+    reset_weekly_time TEXT,
     reported_at INTEGER NOT NULL,
     PRIMARY KEY (group_id, member_id, pool_key)
   );
@@ -159,7 +161,7 @@ db.exec(`
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const TRUSTED_CLIENT_FINGERPRINTS = new Set([
-  '2dcdfcf37f70976e78b8cfaaf3f06f7ce746be582352e0c92f27515f4c1f4bc3', // agy-family-monitor v1.3.0
+  '47c2298615118959235e46c46e73644fb12921c06ba49722281f23cd398c2ca5', // agy-family-monitor v1.4.0
   ...String(process.env.EXTRA_CLIENT_FINGERPRINTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
 ]);
 
@@ -178,7 +180,9 @@ for (const sql of [
   `ALTER TABLE members ADD COLUMN last_account_switches_24h INTEGER DEFAULT 0`,
   `ALTER TABLE members ADD COLUMN allow_auto_claim INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN is_trusted_quota_source INTEGER DEFAULT 0`,
-  `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`
+  `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`,
+  `ALTER TABLE member_quota_snapshots ADD COLUMN reset_5h_time TEXT`,
+  `ALTER TABLE member_quota_snapshots ADD COLUMN reset_weekly_time TEXT`
 ]) {
   try { db.exec(sql); } catch {}
 }
@@ -273,37 +277,58 @@ async function recordTamperEvent({ group_id, member_id = null, display_name = ''
   });
 }
 
-function buildBucketsDigestForVerify(buckets = []) {
-  let sIn = 0, sOut = 0, sTh = 0, sCa = 0, sReq = 0;
-  const tierCounts = { xhigh: 0, high: 0, medium: 0, low: 0, none: 0, unknown: 0 };
-  for (const b of buckets) {
-    sIn += Number(b.input_tokens || 0);
-    sOut += Number(b.output_tokens || 0);
-    sTh += Number(b.thinking_tokens || 0);
-    sCa += Number(b.cache_read_tokens || 0);
-    sReq += Number(b.request_count || 0);
-    const t = Object.prototype.hasOwnProperty.call(tierCounts, b.thinking_tier) ? b.thinking_tier : 'unknown';
-    tierCounts[t] += Number(b.request_count || 0);
+function resolveClientIp(req) {
+  const remote = String(req.socket?.remoteAddress || 'unknown').trim();
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1' || remote.startsWith('172.') || remote.startsWith('::ffff:172.');
+  if (isLoopback && req.headers['cf-connecting-ip']) {
+    return String(req.headers['cf-connecting-ip']).trim().slice(0, 64);
   }
-  return `${buckets.length}:${sIn}:${sOut}:${sTh}:${sCa}:${sReq}:${tierCounts.xhigh},${tierCounts.high},${tierCounts.medium},${tierCounts.low},${tierCounts.none},${tierCounts.unknown}`;
+  return remote;
+}
+
+function buildCanonicalPayloadDigestForVerify(body) {
+  const buckets = Array.isArray(body.buckets) ? body.buckets : [];
+  const normBuckets = buckets
+    .map(b => [
+      Number(b.ts_bucket || 0),
+      String(b.model || ''),
+      String(b.thinking_tier || ''),
+      Number(b.input_tokens || 0),
+      Number(b.output_tokens || 0),
+      Number(b.thinking_tokens || 0),
+      Number(b.cache_read_tokens || 0),
+      Number(b.request_count || 0)
+    ].join('|'))
+    .sort()
+    .join(';');
+  const qPools = Array.isArray(body.official_quotas?.pools)
+    ? body.official_quotas.pools
+        .map(p => [
+          String(p.pool_key || ''),
+          p.remaining_pct ?? '',
+          p.weekly_remaining_pct ?? '',
+          String(p.reset_time || ''),
+          String(p.weekly_reset_time || '')
+        ].join('|'))
+        .sort()
+        .join(';')
+    : '';
+  return sha256(`B:${normBuckets}#Q:${qPools}`);
 }
 
 async function verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash, ts }) {
   const integ = body.integrity;
-  const requiresIntegrity = compareSemver(clientVer, '1.3.0') >= 0;
   if (!integ || typeof integ !== 'object') {
-    if (requiresIntegrity) {
-      await recordTamperEvent({
-        group_id: member.group_id,
-        member_id: member.member_id,
-        display_name: member.display_name,
-        device_hash: deviceHash,
-        event_type: 'MISSING_INTEGRITY',
-        summary: `成员 ${member.display_name} 客户端声称 v${clientVer} 却移除了防篡改签名信封！`,
-        evidence: { clientVer }
-      });
-    }
-    return { verified: false, reason: 'missing' };
+    await recordTamperEvent({
+      group_id: member.group_id,
+      member_id: member.member_id,
+      display_name: member.display_name,
+      device_hash: deviceHash,
+      event_type: 'MISSING_INTEGRITY',
+      summary: `成员 ${member.display_name} 客户端 (v${clientVer}) 缺失防篡改签名信封，已拒收！`,
+      evidence: { clientVer }
+    });
+    return { verified: false, reject: true, reason: 'MISSING_INTEGRITY' };
   }
 
   const codeFp = String(integ.code_fp || '').trim().toLowerCase();
@@ -317,10 +342,10 @@ async function verifyClientIntegrity({ member, rawToken, body, clientVer, device
       display_name: member.display_name,
       device_hash: deviceHash,
       event_type: 'BAD_SIGNATURE',
-      summary: `成员 ${member.display_name} 上报了畸形防篡改签名信封！`,
+      summary: `成员 ${member.display_name} 上报了畸形防篡改签名信封，已拒收！`,
       evidence: { code_fp_prefix: codeFp.slice(0, 12), signedAt }
     });
-    return { verified: false, reason: 'malformed' };
+    return { verified: false, reject: true, reason: 'BAD_SIGNATURE' };
   }
 
   if (Math.abs(ts - signedAt) > 600) {
@@ -334,9 +359,10 @@ async function verifyClientIntegrity({ member, rawToken, body, clientVer, device
       summary: `成员 ${member.display_name} 上报签名时间戳偏差 ${Math.abs(ts - signedAt)} 秒（疑似重放旧包或本机时钟异常）`,
       evidence: { server_ts: ts, signed_at: signedAt }
     });
+    return { verified: false, reject: Math.abs(ts - signedAt) > 3600, reason: 'CLOCK_SKEW' };
   }
 
-  const digest = buildBucketsDigestForVerify(Array.isArray(body.buckets) ? body.buckets : []);
+  const digest = buildCanonicalPayloadDigestForVerify(body);
   const expectedSig = crypto
     .createHmac('sha256', `${rawToken}:${codeFp}`)
     .update(`${signedAt}|${body.account_mode || ''}|${body.account_hash || ''}|${body.device_hash || ''}|${digest}`)
@@ -350,10 +376,10 @@ async function verifyClientIntegrity({ member, rawToken, body, clientVer, device
       display_name: member.display_name,
       device_hash: deviceHash,
       event_type: 'BAD_SIGNATURE',
-      summary: `成员 ${member.display_name} 载荷 HMAC 验签失败（疑似抓包篡改 Token 数值或思考档位）！`,
-      evidence: { code_fp_prefix: codeFp.slice(0, 12), digest }
+      summary: `成员 ${member.display_name} 全载荷 HMAC 验签失败（疑似抓包篡改模型、Token 或官方余量），已拒收！`,
+      evidence: { code_fp_prefix: codeFp.slice(0, 12), digest: digest.slice(0, 16) }
     });
-    return { verified: false, reason: 'bad_sig' };
+    return { verified: false, reject: true, reason: 'BAD_SIGNATURE' };
   }
 
   if (!TRUSTED_CLIENT_FINGERPRINTS.has(codeFp)) {
@@ -363,26 +389,25 @@ async function verifyClientIntegrity({ member, rawToken, body, clientVer, device
       display_name: member.display_name,
       device_hash: deviceHash,
       event_type: 'CODE_MODIFIED',
-      summary: `成员 ${member.display_name} 本地插件核心代码指纹 (${codeFp.slice(0, 12)}) 与官方固化版本不符（检测到尝试修改插件源码）！`,
+      summary: `成员 ${member.display_name} 本地插件核心代码指纹 (${codeFp.slice(0, 12)}) 与官方固化版本不符（检测到修改插件源码），已拒收！`,
       evidence: { reported_fp: codeFp, clientVer }
     });
-    return { verified: false, reason: 'code_modified' };
+    return { verified: false, reject: true, reason: 'CODE_MODIFIED' };
   }
 
-  return { verified: true, reason: 'ok' };
+  return { verified: true, reject: false, reason: 'ok' };
 }
 
 function crossCheckTierAgainstSignals(reportedTier, model, thinkTok, reqCnt) {
-  const normModel = String(model || '').toLowerCase();
+  // 反降级校验严格基于客观物理事实（平均单次思考 Token），绝不仅凭模型名后缀冤枉合法开低思考/无思考的正常成员
   const avgThink = thinkTok / Math.max(1, reqCnt);
-  let inferredMin = null;
-  if (/(?:^|[-_:(\s])(xhigh|x-high|extra[_-]?high|max|ultra)\)?$/.test(normModel) || avgThink >= 24576) {
-    inferredMin = 'xhigh';
-  } else if (/(?:^|[-_:(\s])(high|heavy|deep)\)?$/.test(normModel) || avgThink >= 8192) {
-    inferredMin = 'high';
-  }
-  if (inferredMin && (reportedTier === 'low' || reportedTier === 'none')) {
-    return { finalTier: inferredMin, tampered: true, expected: inferredMin };
+  if (thinkTok > 0) {
+    if (avgThink >= 24576 && ['medium', 'low', 'none'].includes(reportedTier)) {
+      return { finalTier: 'xhigh', tampered: true, expected: 'xhigh' };
+    }
+    if (avgThink >= 8192 && ['low', 'none'].includes(reportedTier)) {
+      return { finalTier: 'high', tampered: true, expected: 'high' };
+    }
   }
   return { finalTier: reportedTier, tampered: false, expected: null };
 }
@@ -390,6 +415,7 @@ function crossCheckTierAgainstSignals(reportedTier, model, thinkTok, reqCnt) {
 async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts }) {
   if (!officialQuotas || typeof officialQuotas !== 'object') return;
   const clampPct = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Math.min(100, Number(v))) : null);
+  const cleanIso = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 64) : null);
   const pools = Array.isArray(officialQuotas.pools) ? officialQuotas.pools.slice(0, 12) : [];
   const normList = [];
   for (const raw of pools) {
@@ -397,38 +423,47 @@ async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts 
     const pk = normalizePoolKey(raw.pool_key || raw.poolKey || '');
     const r5 = clampPct(raw.remaining_pct);
     const r7 = clampPct(raw.weekly_remaining_pct);
-    if (r5 !== null || r7 !== null) normList.push({ pool_key: pk, r5, r7 });
+    if (r5 !== null || r7 !== null) {
+      normList.push({ pool_key: pk, r5, r7, reset5: cleanIso(raw.reset_time), reset7: cleanIso(raw.weekly_reset_time) });
+    }
   }
   if (!normList.length) return;
 
   const upsertSnap = db.prepare(`
-    INSERT INTO member_quota_snapshots (group_id, member_id, pool_key, remaining_5h_pct, remaining_weekly_pct, reported_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO member_quota_snapshots (group_id, member_id, pool_key, remaining_5h_pct, remaining_weekly_pct, reset_5h_time, reset_weekly_time, reported_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(group_id, member_id, pool_key) DO UPDATE SET
       remaining_5h_pct = excluded.remaining_5h_pct,
       remaining_weekly_pct = excluded.remaining_weekly_pct,
+      reset_5h_time = excluded.reset_5h_time,
+      reset_weekly_time = excluded.reset_weekly_time,
       reported_at = excluded.reported_at
   `);
   for (const item of normList) {
-    upsertSnap.run(member.group_id, member.member_id, item.pool_key, item.r5, item.r7, ts);
+    upsertSnap.run(member.group_id, member.member_id, item.pool_key, item.r5, item.r7, item.reset5, item.reset7, ts);
   }
 
-  // 若该成员不是授信组长，则拿其上报余量与组长最近 15 分钟的权威余量做交叉比对
   if (Number(member.is_trusted_quota_source || 0) === 1) return;
   const grp = db.prepare(`SELECT official_5h_updated_at, official_pools_json FROM groups WHERE group_id = ?`).get(member.group_id);
-  if (!grp || !grp.official_pools_json || !grp.official_5h_updated_at || (ts - Number(grp.official_5h_updated_at)) > 900) return;
+  if (!grp || !grp.official_pools_json) return;
 
   let leaderPools = [];
   try { leaderPools = JSON.parse(grp.official_pools_json); } catch {}
   for (const item of normList) {
     const lp = leaderPools.find(x => x && x.pool_key === item.pool_key);
     if (!lp) continue;
-    const diff5 = (item.r5 !== null && lp.remaining_pct !== null && lp.remaining_pct !== undefined)
+    const lpUpdated = Number(lp.updated_at || grp.official_5h_updated_at || 0);
+    if (!lpUpdated || (ts - lpUpdated) > 900) continue;
+
+    // 跨重置周期瞬间（组员与组长 reset_time 不一致）自动跳过，避免正常重置误报
+    const same5hCycle = !item.reset5 || !lp.reset_time || item.reset5 === lp.reset_time;
+    const same7dCycle = !item.reset7 || !lp.weekly_reset_time || item.reset7 === lp.weekly_reset_time;
+    const diff5 = (same5hCycle && item.r5 !== null && lp.remaining_pct !== null && lp.remaining_pct !== undefined)
       ? Math.abs(item.r5 - Number(lp.remaining_pct)) : 0;
-    const diff7 = (item.r7 !== null && lp.weekly_remaining_pct !== null && lp.weekly_remaining_pct !== undefined)
+    const diff7 = (same7dCycle && item.r7 !== null && lp.weekly_remaining_pct !== null && lp.weekly_remaining_pct !== undefined)
       ? Math.abs(item.r7 - Number(lp.weekly_remaining_pct)) : 0;
-    // 偏差 >= 15%（且不是刚满 100% 重置切换瞬间）即记入交叉比对异常留证
-    if ((diff5 >= 15 && item.r5 < 99.5 && Number(lp.remaining_pct) < 99.5) || (diff7 >= 15 && item.r7 < 99.5 && Number(lp.weekly_remaining_pct) < 99.5)) {
+
+    if (diff5 >= 15 || diff7 >= 15) {
       await recordTamperEvent({
         group_id: member.group_id,
         member_id: member.member_id,
@@ -436,7 +471,7 @@ async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts 
         device_hash: '',
         event_type: 'QUOTA_MISMATCH_WITH_LEADER',
         severity: 'warn',
-        summary: `成员 ${member.display_name} 上报的 [${item.pool_key}] 余量 (5h:${item.r5 ?? '-'}% / 周:${item.r7 ?? '-'}%) 与组长权威余量 (5h:${lp.remaining_pct ?? '-'}% / 周:${lp.weekly_remaining_pct ?? '-'}%) 偏差过大（疑似伪造余量或登录了非本家庭组账号）`,
+        summary: `成员 ${member.display_name} 上报的 [${item.pool_key}] 余量 (5h:${item.r5 ?? '-'}% / 周:${item.r7 ?? '-'}%) 与组长权威余量 (5h:${lp.remaining_pct ?? '-'}% / 周:${lp.weekly_remaining_pct ?? '-'}%) 偏差过大（疑似余量异常或登录了非本家庭组账号）`,
         evidence: { pool_key: item.pool_key, member_5h: item.r5, leader_5h: lp.remaining_pct, member_7d: item.r7, leader_7d: lp.weekly_remaining_pct }
       });
     }
@@ -877,7 +912,8 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
         remaining_pct: clampPct(raw.remaining_pct),
         reset_time: cleanIso(raw.reset_time),
         weekly_remaining_pct: clampPct(raw.weekly_remaining_pct),
-        weekly_reset_time: cleanIso(raw.weekly_reset_time)
+        weekly_reset_time: cleanIso(raw.weekly_reset_time),
+        updated_at: ts
       };
       if (item.remaining_pct !== null || item.weekly_remaining_pct !== null) {
         merged.set(pk, item);
@@ -908,7 +944,7 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
     `).run(remWk, resetWk, ts, remWk, ts, groupId);
   }
   if (cleanPools.length > 0) {
-    db.prepare(`UPDATE groups SET official_pools_json = ? WHERE group_id = ?`).run(JSON.stringify(cleanPools), groupId);
+    db.prepare(`UPDATE groups SET official_pools_json = ?, official_5h_updated_at = COALESCE(?, official_5h_updated_at) WHERE group_id = ?`).run(JSON.stringify(cleanPools), ts, groupId);
   }
 }
 
@@ -1018,9 +1054,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, min_client_version: MIN_CLIENT_VERSION });
     }
 
-    // 零配置自动认领 & 未知成员入组申请入口（免 Token，按 IP 限流 + 一次性认领防抢注）
+    // 零配置自动认领 & 未知成员入组申请入口（免 Token，按真实来源 IP 限流 + 一次性认领防抢注）
     if (req.method === 'POST' && url.pathname === '/v1/auto-enroll') {
-      const enrollIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+      const enrollIp = resolveClientIp(req);
       if (!checkRateLimit(`enroll:${enrollIp}`, 15, 60_000)) {
         return sendJson(res, 429, { error: 'RATE_LIMITED' });
       }
@@ -1141,6 +1177,10 @@ const server = http.createServer(async (req, res) => {
       `).get(sha256(rawToken));
       if (!member) return sendJson(res, 403, { error: 'INVALID_OR_DISABLED_MEMBER_TOKEN' });
 
+      if (!checkRateLimit(`ingest:${member.member_id}`, 20, 60_000)) {
+        return sendJson(res, 429, { error: 'RATE_LIMITED' });
+      }
+
       const body = await readBody(req);
       const clientVer = sanitizeIdent(body.client_version, '0.0.0');
 
@@ -1165,6 +1205,12 @@ const server = http.createServer(async (req, res) => {
 
       if (buckets.length > 2000) {
         return sendJson(res, 400, { error: 'TOO_MANY_BUCKETS_MAX_2000' });
+      }
+
+      // 所有模式统一强制执行代码指纹 + 全载荷 HMAC 完整性验签，未通过直接 403 拒收并留证
+      const integRes = await verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash: topDeviceHash, ts });
+      if (integRes.reject) {
+        return sendJson(res, 403, { error: 'INTEGRITY_CHECK_FAILED', reason: integRes.reason });
       }
 
       if (accountMode === 'personal_standby' && buckets.length === 0) {
@@ -1209,12 +1255,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { error: 'ACCOUNT_HASH_MISMATCH' });
       }
 
-      if (!checkRateLimit(`ingest:${member.member_id}`, 20, 60_000)) {
-        return sendJson(res, 429, { error: 'RATE_LIMITED' });
-      }
-
-      await verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash: topDeviceHash, ts });
-
       const upsertStmt = db.prepare(`
         INSERT INTO usage_buckets (
           group_id, member_id, device_hash, ts_bucket, model, thinking_tier, tier_source,
@@ -1230,7 +1270,7 @@ const server = http.createServer(async (req, res) => {
           request_count = excluded.request_count,
           tier_source = excluded.tier_source,
           updated_at = excluded.updated_at
-        WHERE usage_buckets.ts_bucket >= (excluded.updated_at - 7200)
+        WHERE usage_buckets.ts_bucket >= (excluded.updated_at - 86400)
           AND (
             excluded.request_count > usage_buckets.request_count
             OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens)
@@ -1286,7 +1326,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           const weighted = calcWeightedUnits(model, inTok, outTok, thinkTok, cacheTok);
-          upsertStmt.run(
+          const info = upsertStmt.run(
             member.group_id,
             member.member_id,
             devHash,
@@ -1302,7 +1342,7 @@ const server = http.createServer(async (req, res) => {
             reqCnt,
             ts
           );
-          accepted++;
+          if (info.changes > 0) accepted++;
         }
         db.exec('COMMIT');
       } catch (txErr) {
@@ -1351,7 +1391,7 @@ const server = http.createServer(async (req, res) => {
 
     // 仅 /api/muse/* 只读监控口子允许 ?key= 直连，所有 /admin/* 强制走 Authorization: Bearer
     const isMuseReadPath = req.method === 'GET' && (url.pathname === '/api/muse/status' || url.pathname === '/api/muse/brief');
-    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    const clientIp = resolveClientIp(req);
 
     if (!requireSuperAdmin(req, url, isMuseReadPath)) {
       if (!checkRateLimit(`authfail:${clientIp}`, 15, 60_000)) {
@@ -1559,7 +1599,12 @@ const server = http.createServer(async (req, res) => {
           .run(targetGroupId, targetGroupId, DEFAULT_BILLING_START_AT, ts);
         db.prepare(`UPDATE members SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
         db.prepare(`UPDATE OR IGNORE usage_buckets SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`DELETE FROM usage_buckets WHERE member_id = ? AND group_id != ?`).run(memberId, targetGroupId);
         db.prepare(`UPDATE OR IGNORE member_devices SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`DELETE FROM member_devices WHERE member_id = ? AND group_id != ?`).run(memberId, targetGroupId);
+        db.prepare(`UPDATE OR IGNORE member_quota_snapshots SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`DELETE FROM member_quota_snapshots WHERE member_id = ? AND group_id != ?`).run(memberId, targetGroupId);
+        db.prepare(`UPDATE tamper_logs SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
         db.prepare(`UPDATE alerts SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
         db.exec('COMMIT');
       } catch (e) {
@@ -1579,6 +1624,8 @@ const server = http.createServer(async (req, res) => {
       try {
         db.prepare(`DELETE FROM usage_buckets WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM member_devices WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM member_quota_snapshots WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM tamper_logs WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM alerts WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM members WHERE member_id = ?`).run(memberId);
         db.exec('COMMIT');
@@ -1934,11 +1981,11 @@ const server = http.createServer(async (req, res) => {
         memberPoolTotals[r.member_id][pk].tokens_7d += t7;
       }
 
-      // 查询近 30 分钟内普通成员上报的官方余量快照（用于与组长比对 & 组长离线时的中位数参考）
+      // 查询近 30 分钟内普通成员上报的官方余量快照（补齐 group_id 联合匹配防止调组串算）
       const peerSnapRows = db.prepare(`
         SELECT s.pool_key, s.remaining_5h_pct, s.remaining_weekly_pct, s.reported_at, m.display_name, m.is_trusted_quota_source
         FROM member_quota_snapshots s
-        JOIN members m ON m.member_id = s.member_id
+        JOIN members m ON m.member_id = s.member_id AND m.group_id = s.group_id
         WHERE s.group_id = ? AND s.reported_at >= ? AND m.active = 1
       `).all(groupId, now - 1800);
 
@@ -1976,14 +2023,18 @@ const server = http.createServer(async (req, res) => {
 
       const activeReportedMemberCount = rawLeaderboard.filter(m => m.active && m.last_heartbeat_at).length;
 
-      const tamperCountMap = new Map();
+      const tamperCriticalMap = new Map();
+      const tamperWarnMap = new Map();
       for (const r of db.prepare(`
-        SELECT member_id, COUNT(*) AS cnt
+        SELECT member_id,
+          SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
+          SUM(CASE WHEN severity != 'critical' THEN 1 ELSE 0 END) AS warn_cnt
         FROM tamper_logs
         WHERE group_id = ? AND created_at >= ?
         GROUP BY member_id
       `).all(groupId, since7d)) {
-        tamperCountMap.set(r.member_id, Number(r.cnt || 0));
+        tamperCriticalMap.set(r.member_id, Number(r.crit_cnt || 0));
+        tamperWarnMap.set(r.member_id, Number(r.warn_cnt || 0));
       }
 
       const leaderboard = rawLeaderboard.map(m => {
@@ -2020,7 +2071,8 @@ const server = http.createServer(async (req, res) => {
           pools_usage: poolsUsage,
           active_devices_24h: devCountMap.get(m.member_id) || 0,
           shared_host_peers: sharedHostMap.get(m.member_id) || 0,
-          tamper_count_7d: tamperCountMap.get(m.member_id) || 0
+          tamper_count_7d: tamperCriticalMap.get(m.member_id) || 0,
+          warn_count_7d: tamperWarnMap.get(m.member_id) || 0
         };
       });
 
@@ -2468,5 +2520,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.9.1 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v1.0.0 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });
