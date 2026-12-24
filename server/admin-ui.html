@@ -23,10 +23,18 @@
     .standby { background:rgba(245,158,11,.18); color:var(--amber); }
     .dead { background:rgba(239,68,68,.2); color:var(--red); }
     .alert-item { padding:10px 12px; border-radius:8px; background:rgba(239,68,68,.15); border-left:4px solid var(--red); margin-bottom:8px; font-size:13px; display:flex; justify-content:space-between; align-items:center; gap:10px; }
-    .tier-bar { display:flex; height:8px; width:120px; background:#334155; border-radius:4px; overflow:hidden; }
+    .tier-bar { display:flex; height:8px; width:110px; background:#334155; border-radius:4px; overflow:hidden; }
     .t-light { background:var(--green); }
     .t-med { background:var(--amber); }
     .t-heavy { background:var(--purple); }
+    .pct-bar { height:6px; width:72px; background:#334155; border-radius:4px; overflow:hidden; margin-top:4px; }
+    .pct-fill-5h { height:100%; background:#38bdf8; }
+    .pct-fill-7d { height:100%; background:#a855f7; }
+    .stat-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:18px; }
+    .stat-box { background:var(--card); border:1px solid #334155; border-radius:10px; padding:14px 16px; }
+    .stat-title { font-size:12px; color:var(--muted); margin-bottom:6px; }
+    .stat-val { font-size:20px; font-weight:700; color:#f8fafc; }
+    .stat-sub { font-size:12px; color:var(--muted); margin-top:4px; }
     code { background:#020617; padding:10px 12px; border-radius:6px; display:block; margin-top:8px; word-break:break-all; color:#38bdf8; font-size:12.5px; }
     .label-sm { font-size:12px; color:var(--muted); margin-top:10px; }
   </style>
@@ -34,11 +42,12 @@
 <body>
   <div class="wrap">
     <h1>
-      <span>🛰️ agy-radar v0.2 家庭组私密看板</span>
+      <span>🛰️ agy-radar v0.3 家庭组私密看板</span>
       <div class="row">
         <input type="text" id="groupId" value="my-family" placeholder="家庭组 ID" style="width:130px;" />
         <input type="password" id="adminKey" placeholder="输入 ADMIN_KEY（仅当前会话保存）" />
         <select id="hours">
+          <option value="5">过去 5 小时（短池）</option>
           <option value="24">过去 24 小时</option>
           <option value="168" selected>过去 7 天（周池）</option>
           <option value="720">过去 30 天</option>
@@ -46,6 +55,24 @@
         <button onclick="loadDashboard()">刷新数据</button>
       </div>
     </h1>
+
+    <div class="stat-grid" id="poolSummaryBox" style="display:none;">
+      <div class="stat-box">
+        <div class="stat-title">⚡ 5h 短池全组总消耗</div>
+        <div class="stat-val" id="sum5hUnits">-</div>
+        <div class="stat-sub" id="sum5hTokens">-</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-title">📅 周池 (7d) 全组总消耗</div>
+        <div class="stat-val" id="sum7dUnits">-</div>
+        <div class="stat-sub" id="sum7dTokens">-</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-title">⚖️ 官方掉电守恒对账（最新）</div>
+        <div class="stat-val" id="reconStatus">-</div>
+        <div class="stat-sub" id="reconSub">尚未录入官方剩余 %</div>
+      </div>
+    </div>
 
     <div class="card" id="alertsBox" style="display:none;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -66,10 +93,10 @@
       <table>
         <thead>
           <tr>
-            <th>排名</th><th>成员</th><th>守护状态</th><th>估算等效积分</th><th>原始 Tokens (思考 / 缓存)</th><th>轻/中/重度请求</th><th>思考分布</th><th>操作</th>
+            <th>排名</th><th>成员</th><th>守护与风控状态</th><th>5h 池占比</th><th>周池 (7d) 占比</th><th>当前窗积分</th><th>原始 Tokens (思考 / 缓存)</th><th>轻/中/重度</th><th>操作</th>
           </tr>
         </thead>
-        <tbody id="leaderBody"><tr><td colspan="8" style="color:var(--muted)">请输入 ADMIN_KEY 后点击刷新</td></tr></tbody>
+        <tbody id="leaderBody"><tr><td colspan="9" style="color:var(--muted)">请输入 ADMIN_KEY 后点击刷新</td></tr></tbody>
       </table>
     </div>
 
@@ -94,13 +121,18 @@
         <div id="inviteOut"></div>
       </div>
 
-      <div class="card" style="width:350px;">
-        <h3 style="margin:0 0 10px;">⚖️ 官方总池累计差值对账</h3>
+      <div class="card" style="width:420px;">
+        <h3 style="margin:0 0 10px;">⚖️ 全员相加 vs 官方掉电守恒对账</h3>
         <div class="row">
-          <input id="pctInput" type="number" step="0.1" min="0" max="100" placeholder="当前官方剩余 % (如 72)" style="flex:1;" />
+          <select id="poolType" style="width:110px;">
+            <option value="weekly">周池 (7d)</option>
+            <option value="5h">5h 短池</option>
+          </select>
+          <input id="pctInput" type="number" step="0.1" min="0" max="100" placeholder="官方剩余 % (如 72)" style="flex:1;" />
           <button onclick="reportQuota()">核对</button>
         </div>
-        <p id="quotaMeta" style="font-size:12px;color:var(--muted);margin:8px 0 0;">对比两次核对间的全组历史累计新增 Token，若官方掉电 >= 3% 但无新增上报即触发告警。</p>
+        <p id="quotaMeta" style="font-size:12px;color:var(--muted);margin:8px 0 0;">对比两次核对间的全员相加新增积分与官方掉电 %，自动计算守恒率并捕获幽灵掉电。</p>
+        <div id="quotaHistory" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
       </div>
     </div>
   </div>
@@ -129,9 +161,40 @@
       if (!res.ok) return alert('鉴权失败或服务异常: ' + res.status);
       const data = await res.json();
 
-      if (data.group_info && data.group_info.last_official_remaining_pct !== null) {
+      if (data.pool_summary) {
+        document.getElementById('poolSummaryBox').style.display = 'grid';
+        document.getElementById('sum5hUnits').textContent = fmt(data.pool_summary.total_units_5h) + ' 积分';
+        document.getElementById('sum5hTokens').textContent = fmt(data.pool_summary.total_tokens_5h) + ' Tokens';
+        document.getElementById('sum7dUnits').textContent = fmt(data.pool_summary.total_units_7d) + ' 积分';
+        document.getElementById('sum7dTokens').textContent = fmt(data.pool_summary.total_tokens_7d) + ' Tokens';
+      }
+
+      const statusLabelMap = {
+        baseline: '已建基线',
+        normal: '✅ 守恒正常',
+        reset: '🔄 额度已重置',
+        underreported: '⚠️ 上报偏低',
+        ghost_drain: '🚨 幽灵掉电'
+      };
+      const latestRec = data.reconciliation && (data.reconciliation.latest_weekly || data.reconciliation.latest_5h);
+      if (latestRec) {
+        document.getElementById('reconStatus').textContent =
+          `${statusLabelMap[latestRec.conservation_status] || latestRec.conservation_status}` +
+          (latestRec.conservation_pct !== null ? ` (${latestRec.conservation_pct}%)` : '');
+        document.getElementById('reconSub').textContent =
+          `[${latestRec.pool_type === '5h' ? '5h池' : '周池'}] 剩余 ${latestRec.remaining_pct}%` +
+          (latestRec.delta_drop_pct !== null ? ` · 掉电 ${latestRec.delta_drop_pct}% / 全员+${fmt(latestRec.delta_units)}积分` : '');
         document.getElementById('quotaMeta').textContent =
-          `上次记录官方剩余 ${data.group_info.last_official_remaining_pct}%（核对时间：${new Date(data.group_info.last_official_checked_at * 1000).toLocaleString()}）`;
+          `上次核对：${new Date(latestRec.checked_at * 1000).toLocaleString()} · 剩余 ${latestRec.remaining_pct}%`;
+      }
+      if (data.reconciliation && data.reconciliation.history && data.reconciliation.history.length > 0) {
+        document.getElementById('quotaHistory').innerHTML = data.reconciliation.history.slice(0, 5).map(h =>
+          `<div style="padding:4px 0;border-top:1px solid #334155;">` +
+          `[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>` +
+          (h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% · 全员+${fmt(h.delta_units)}分` : '') +
+          ` · ${esc(statusLabelMap[h.conservation_status] || h.conservation_status)}` +
+          `</div>`
+        ).join('');
       }
 
       const alertsBox = document.getElementById('alertsBox');
@@ -165,25 +228,35 @@
           statusHtml = `<span class="badge ok">家庭号在线 (${ago}m · v${esc(m.last_client_version)})</span>`;
         }
 
+        const riskTags = [];
+        if (Number(m.active_devices_24h || 0) >= 2) {
+          riskTags.push(`<span class="badge dead" style="margin-top:4px;">📱 ${m.active_devices_24h}台设备共号</span>`);
+        }
+        if (Number(m.shared_host_peers || 0) >= 1) {
+          riskTags.push(`<span class="badge dead" style="margin-top:4px;">💻 同机双成员</span>`);
+        }
+        if (Number(m.last_seen_account_count || 1) >= 2) {
+          riskTags.push(`<span class="badge standby" style="margin-top:4px;">🔀 单机${m.last_seen_account_count}号/切${m.last_account_switches_24h || 0}次</span>`);
+        }
+
+        const s5 = Number(m.share_5h_pct || 0);
+        const s7 = Number(m.share_7d_pct || 0);
         const lReq = Number(m.light_reqs || 0);
         const mReq = Number(m.medium_reqs || 0);
         const hReq = Number(m.heavy_reqs || 0);
-        const sumTier = (lReq + mReq + hReq) || 1;
-        const pL = (lReq / sumTier * 100).toFixed(0);
-        const pM = (mReq / sumTier * 100).toFixed(0);
-        const pH = (hReq / sumTier * 100).toFixed(0);
 
         return `<tr>
           <td>#${idx + 1}</td>
           <td><strong>${esc(m.display_name)}</strong></td>
-          <td>${statusHtml}</td>
+          <td>${statusHtml}${riskTags.length ? '<br>' + riskTags.join(' ') : ''}</td>
+          <td><strong>${s5}%</strong> <span style="color:var(--muted);font-size:11px;">(${fmt(m.units_5h)})</span><div class="pct-bar"><div class="pct-fill-5h" style="width:${Math.min(100, s5)}%"></div></div></td>
+          <td><strong>${s7}%</strong> <span style="color:var(--muted);font-size:11px;">(${fmt(m.units_7d)})</span><div class="pct-bar"><div class="pct-fill-7d" style="width:${Math.min(100, s7)}%"></div></div></td>
           <td><strong style="color:#38bdf8">${fmt(m.weighted_units)}</strong></td>
           <td>${fmt(m.total_tokens)} <span style="color:var(--muted);font-size:12px;">(${fmt(m.thinking_tokens)} / 缓存 ${fmt(m.cache_read_tokens)})</span></td>
           <td>轻 ${lReq} / 中 ${mReq} / 重 <strong style="color:#c084fc">${hReq}</strong></td>
-          <td><div class="tier-bar"><div class="t-light" style="width:${pL}%"></div><div class="t-med" style="width:${pM}%"></div><div class="t-heavy" style="width:${pH}%"></div></div></td>
           <td><button class="secondary" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button></td>
         </tr>`;
-      }).join('') || '<tr><td colspan="8">暂无成员，请在下方添加</td></tr>';
+      }).join('') || '<tr><td colspan="9">暂无成员，请在下方添加</td></tr>';
 
       document.getElementById('detailBody').innerHTML = data.breakdown.map(b => `<tr>
         <td>${esc(b.display_name)}</td>
@@ -232,14 +305,15 @@
 
     async function reportQuota() {
       const remaining_pct = Number(document.getElementById('pctInput').value);
+      const pool_type = document.getElementById('poolType').value;
       const group_id = grpInput.value.trim() || 'my-family';
       const res = await fetch('/admin/official-quota', {
         method: 'POST', headers: headers(),
-        body: JSON.stringify({ group_id, remaining_pct })
+        body: JSON.stringify({ group_id, pool_type, remaining_pct })
       });
       const d = await res.json();
       if (!res.ok) return alert(d.error);
-      alert(`对账完成！距上次核对全组新增上报 ${fmt(d.delta_tokens_since_last_check)} Tokens`);
+      alert(`对账完成 [${pool_type}]！状态：${d.conservation_status}，全员相加新增 ${fmt(d.delta_units_since_last_check)} 积分 (${fmt(d.delta_tokens_since_last_check)} Tokens)`);
       loadDashboard();
     }
   </script>

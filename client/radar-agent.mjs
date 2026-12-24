@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
-const CLIENT_VERSION = '0.2.0';
+const CLIENT_VERSION = '0.3.0';
 const CONFIG_DIR = process.env.AGY_CONFIG_DIR || path.join(os.homedir(), '.config', 'agy-radar');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 const STATE_PATH = path.join(CONFIG_DIR, 'ledger-state.json');
@@ -28,17 +28,32 @@ function loadState() {
         last_sync_at: Number(s.last_sync_at || 0),
         last_poll_at: Number(s.last_poll_at || 0),
         last_mode: String(s.last_mode || 'unknown'),
+        last_account_hash12: String(s.last_account_hash12 || ''),
+        seen_accounts: Array.isArray(s.seen_accounts) ? s.seen_accounts : [],
+        switch_events: Array.isArray(s.switch_events) ? s.switch_events : [],
         excluded_buckets: Array.isArray(s.excluded_buckets) ? s.excluded_buckets : []
       };
     }
   } catch {}
-  return { last_sync_at: 0, last_poll_at: 0, last_mode: 'unknown', excluded_buckets: [] };
+  return {
+    last_sync_at: 0,
+    last_poll_at: 0,
+    last_mode: 'unknown',
+    last_account_hash12: '',
+    seen_accounts: [],
+    switch_events: [],
+    excluded_buckets: []
+  };
 }
 
 function saveState(state) {
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  const cutoff = Math.floor(Date.now() / 1000) - 72 * 3600;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff = nowSec - 72 * 3600;
+  const cutoff24h = nowSec - 24 * 3600;
   state.excluded_buckets = [...new Set(state.excluded_buckets)].filter(b => b >= cutoff);
+  state.seen_accounts = (state.seen_accounts || []).filter(x => x && x.ts >= cutoff24h);
+  state.switch_events = (state.switch_events || []).filter(t => Number(t) >= cutoff24h);
   fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
 }
 
@@ -166,6 +181,17 @@ function pollAccountTimeline(cfg) {
   const nowSec = Math.floor(Date.now() / 1000);
   const curBucket = Math.floor(nowSec / 300) * 300;
   const detected = detectCurrentAccount();
+
+  if (detected.hash) {
+    const h12 = detected.hash.slice(0, 12);
+    if (state.last_account_hash12 && state.last_account_hash12 !== h12) {
+      state.switch_events.push(nowSec);
+    }
+    state.last_account_hash12 = h12;
+    const existing = state.seen_accounts.find(x => x.hash12 === h12);
+    if (existing) existing.ts = nowSec;
+    else state.seen_accounts.push({ hash12: h12, ts: nowSec });
+  }
 
   if (detected.hash && cfg.bound_account_hash && detected.hash !== cfg.bound_account_hash) {
     state.excluded_buckets.push(curBucket);
@@ -507,11 +533,17 @@ async function syncOnce() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   const { detected, state } = pollAccountTimeline(cfg);
   const nowSec = Math.floor(Date.now() / 1000);
+  const deviceHash = getDeviceHash();
+  const seenAccountCount24h = Math.max(1, (state.seen_accounts || []).length);
+  const accountSwitches24h = (state.switch_events || []).length;
 
   let payload;
   if (detected.hash && cfg.bound_account_hash && detected.hash !== cfg.bound_account_hash) {
     payload = {
       client_version: CLIENT_VERSION,
+      device_hash: deviceHash,
+      seen_account_count_24h: seenAccountCount24h,
+      account_switches_24h: accountSwitches24h,
       account_mode: 'personal_standby',
       buckets: []
     };
@@ -519,6 +551,9 @@ async function syncOnce() {
   } else if (!detected.hash) {
     payload = {
       client_version: CLIENT_VERSION,
+      device_hash: deviceHash,
+      seen_account_count_24h: seenAccountCount24h,
+      account_switches_24h: accountSwitches24h,
       account_mode: 'undetected',
       buckets: []
     };
@@ -528,6 +563,9 @@ async function syncOnce() {
     const { buckets } = collectBucketsSince(sinceSec, state.excluded_buckets, cfg.bound_account_hash);
     payload = {
       client_version: CLIENT_VERSION,
+      device_hash: deviceHash,
+      seen_account_count_24h: seenAccountCount24h,
+      account_switches_24h: accountSwitches24h,
       account_mode: 'family',
       account_hash: detected.hash,
       buckets
