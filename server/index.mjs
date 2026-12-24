@@ -126,9 +126,32 @@ db.exec(`
     first_seen_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS tamper_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL,
+    member_id TEXT,
+    display_name TEXT,
+    device_hash TEXT,
+    event_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'critical',
+    summary TEXT NOT NULL,
+    evidence_json TEXT,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS system_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `);
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
+const TRUSTED_CLIENT_FINGERPRINTS = new Set([
+  '2dcdfcf37f70976e78b8cfaaf3f06f7ce746be582352e0c92f27515f4c1f4bc3', // agy-family-monitor v1.3.0
+  ...String(process.env.EXTRA_CLIENT_FINGERPRINTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+]);
 
 for (const sql of [
   `ALTER TABLE groups ADD COLUMN last_official_total_tokens INTEGER DEFAULT 0`,
@@ -144,10 +167,24 @@ for (const sql of [
   `ALTER TABLE members ADD COLUMN last_seen_account_count INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN last_account_switches_24h INTEGER DEFAULT 0`,
   `ALTER TABLE members ADD COLUMN allow_auto_claim INTEGER DEFAULT 1`,
+  `ALTER TABLE members ADD COLUMN is_trusted_quota_source INTEGER DEFAULT 0`,
   `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`
 ]) {
   try { db.exec(sql); } catch {}
 }
+
+// 默认开启严格预录白名单模式，防止陌生人刷假入组申请
+db.prepare(`INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES ('strict_whitelist_mode', '1', ?)`).run(Math.floor(Date.now() / 1000));
+// 自动将名字含「组长」的成员或每个组首个成员设为官方余量授信源（避免已有家庭组断更余量）
+db.exec(`UPDATE members SET is_trusted_quota_source = 1 WHERE display_name LIKE '%组长%'`);
+db.exec(`
+  UPDATE members SET is_trusted_quota_source = 1
+  WHERE member_id IN (
+    SELECT m1.member_id FROM members m1
+    WHERE NOT EXISTS (SELECT 1 FROM members m2 WHERE m2.group_id = m1.group_id AND m2.is_trusted_quota_source = 1)
+      AND m1.created_at = (SELECT MIN(m3.created_at) FROM members m3 WHERE m3.group_id = m1.group_id)
+  )
+`);
 
 // 已经正常上报过心跳的存量成员自动锁定一次性认领开关，防止被二次套领
 db.exec(`UPDATE members SET allow_auto_claim = 0 WHERE last_heartbeat_at IS NOT NULL AND allow_auto_claim IS NULL`);
@@ -161,6 +198,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_qc_group_pool_ts ON quota_checks(group_id, pool_type, checked_at DESC);
   CREATE INDEX IF NOT EXISTS idx_alerts_group_res_ts ON alerts(group_id, resolved, alert_type, member_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_members_group_active ON members(group_id, active);
+  CREATE INDEX IF NOT EXISTS idx_tamper_group_ts ON tamper_logs(group_id, created_at DESC);
 `);
 
 // 确保现有家庭组生效起始时间不早于最新默认起算点，并清理生效前的旧数据桶
@@ -194,6 +232,149 @@ function normalizePoolKey(raw) {
     return 'Claude & GPT';
   }
   return 'Gemini';
+}
+
+function isStrictWhitelistMode() {
+  const row = db.prepare(`SELECT value FROM system_settings WHERE key = 'strict_whitelist_mode'`).get();
+  return !row || row.value !== '0';
+}
+
+async function recordTamperEvent({ group_id, member_id = null, display_name = '', device_hash = '', event_type, severity = 'critical', summary, evidence = {} }) {
+  const ts = nowSec();
+  // 同成员同类型 10 分钟内去重避免单次批量刷屏，但每次独立行为永久留档
+  const dup = db.prepare(`
+    SELECT id FROM tamper_logs
+    WHERE group_id = ? AND COALESCE(member_id, '') = COALESCE(?, '') AND event_type = ? AND created_at > ?
+    LIMIT 1
+  `).get(group_id, member_id, event_type, ts - 600);
+  if (!dup) {
+    db.prepare(`
+      INSERT INTO tamper_logs (group_id, member_id, display_name, device_hash, event_type, severity, summary, evidence_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(group_id, member_id, display_name, device_hash, event_type, severity, summary, JSON.stringify(evidence), ts);
+  }
+  await emitAlert({
+    group_id,
+    member_id,
+    alert_type: event_type,
+    severity,
+    message: `🛡️ [防篡改取证] ${summary}`,
+    detail: evidence
+  });
+}
+
+function buildBucketsDigestForVerify(buckets = []) {
+  let sIn = 0, sOut = 0, sTh = 0, sCa = 0, sReq = 0;
+  const tierCounts = { xhigh: 0, high: 0, medium: 0, low: 0, none: 0, unknown: 0 };
+  for (const b of buckets) {
+    sIn += Number(b.input_tokens || 0);
+    sOut += Number(b.output_tokens || 0);
+    sTh += Number(b.thinking_tokens || 0);
+    sCa += Number(b.cache_read_tokens || 0);
+    sReq += Number(b.request_count || 0);
+    const t = Object.prototype.hasOwnProperty.call(tierCounts, b.thinking_tier) ? b.thinking_tier : 'unknown';
+    tierCounts[t] += Number(b.request_count || 0);
+  }
+  return `${buckets.length}:${sIn}:${sOut}:${sTh}:${sCa}:${sReq}:${tierCounts.xhigh},${tierCounts.high},${tierCounts.medium},${tierCounts.low},${tierCounts.none},${tierCounts.unknown}`;
+}
+
+async function verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash, ts }) {
+  const integ = body.integrity;
+  const requiresIntegrity = compareSemver(clientVer, '1.3.0') >= 0;
+  if (!integ || typeof integ !== 'object') {
+    if (requiresIntegrity) {
+      await recordTamperEvent({
+        group_id: member.group_id,
+        member_id: member.member_id,
+        display_name: member.display_name,
+        device_hash: deviceHash,
+        event_type: 'MISSING_INTEGRITY',
+        summary: `成员 ${member.display_name} 客户端声称 v${clientVer} 却移除了防篡改签名信封！`,
+        evidence: { clientVer }
+      });
+    }
+    return { verified: false, reason: 'missing' };
+  }
+
+  const codeFp = String(integ.code_fp || '').trim().toLowerCase();
+  const signedAt = Number(integ.signed_at || 0);
+  const sig = String(integ.sig || '').trim().toLowerCase();
+
+  if (!/^[a-f0-9]{64}$/.test(codeFp) || !/^[a-f0-9]{64}$/.test(sig) || !Number.isFinite(signedAt)) {
+    await recordTamperEvent({
+      group_id: member.group_id,
+      member_id: member.member_id,
+      display_name: member.display_name,
+      device_hash: deviceHash,
+      event_type: 'BAD_SIGNATURE',
+      summary: `成员 ${member.display_name} 上报了畸形防篡改签名信封！`,
+      evidence: { code_fp_prefix: codeFp.slice(0, 12), signedAt }
+    });
+    return { verified: false, reason: 'malformed' };
+  }
+
+  if (Math.abs(ts - signedAt) > 600) {
+    await recordTamperEvent({
+      group_id: member.group_id,
+      member_id: member.member_id,
+      display_name: member.display_name,
+      device_hash: deviceHash,
+      event_type: 'REPLAY_OR_CLOCK_SKEW',
+      severity: 'warn',
+      summary: `成员 ${member.display_name} 上报签名时间戳偏差 ${Math.abs(ts - signedAt)} 秒（疑似重放旧包或本机时钟异常）`,
+      evidence: { server_ts: ts, signed_at: signedAt }
+    });
+  }
+
+  const digest = buildBucketsDigestForVerify(Array.isArray(body.buckets) ? body.buckets : []);
+  const expectedSig = crypto
+    .createHmac('sha256', `${rawToken}:${codeFp}`)
+    .update(`${signedAt}|${body.account_mode || ''}|${body.account_hash || ''}|${body.device_hash || ''}|${digest}`)
+    .digest('hex');
+
+  const sigMatch = crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'));
+  if (!sigMatch) {
+    await recordTamperEvent({
+      group_id: member.group_id,
+      member_id: member.member_id,
+      display_name: member.display_name,
+      device_hash: deviceHash,
+      event_type: 'BAD_SIGNATURE',
+      summary: `成员 ${member.display_name} 载荷 HMAC 验签失败（疑似抓包篡改 Token 数值或思考档位）！`,
+      evidence: { code_fp_prefix: codeFp.slice(0, 12), digest }
+    });
+    return { verified: false, reason: 'bad_sig' };
+  }
+
+  if (!TRUSTED_CLIENT_FINGERPRINTS.has(codeFp)) {
+    await recordTamperEvent({
+      group_id: member.group_id,
+      member_id: member.member_id,
+      display_name: member.display_name,
+      device_hash: deviceHash,
+      event_type: 'CODE_MODIFIED',
+      summary: `成员 ${member.display_name} 本地插件核心代码指纹 (${codeFp.slice(0, 12)}) 与官方固化版本不符（检测到尝试修改插件源码）！`,
+      evidence: { reported_fp: codeFp, clientVer }
+    });
+    return { verified: false, reason: 'code_modified' };
+  }
+
+  return { verified: true, reason: 'ok' };
+}
+
+function crossCheckTierAgainstSignals(reportedTier, model, thinkTok, reqCnt) {
+  const normModel = String(model || '').toLowerCase();
+  const avgThink = thinkTok / Math.max(1, reqCnt);
+  let inferredMin = null;
+  if (/(?:^|[-_:(\s])(xhigh|x-high|extra[_-]?high|max|ultra)\)?$/.test(normModel) || avgThink >= 24576) {
+    inferredMin = 'xhigh';
+  } else if (/(?:^|[-_:(\s])(high|heavy|deep)\)?$/.test(normModel) || avgThink >= 8192) {
+    inferredMin = 'high';
+  }
+  if (inferredMin && (reportedTier === 'low' || reportedTier === 'none')) {
+    return { finalTier: inferredMin, tampered: true, expected: inferredMin };
+  }
+  return { finalTier: reportedTier, tampered: false, expected: null };
 }
 
 function classifyModelPool(model) {
@@ -559,6 +740,15 @@ function buildMuseEvaluation(groupId) {
     }
   }
 
+  const recentTampers = db.prepare(`
+    SELECT display_name, event_type, summary FROM tamper_logs
+    WHERE group_id = ? AND created_at >= ?
+    ORDER BY created_at DESC LIMIT 5
+  `).all(groupId, now - 24 * 3600);
+  for (const t of recentTampers) {
+    reasons.push(`🛡️ 防篡改告警 [${t.event_type}]：${t.summary}`);
+  }
+
   const lines = [
     `STATUS: ${reasons.length > 0 ? 'ALERT' : 'OK'}`,
     `🛰️ 家庭组 [${groupId}] 额度播报`,
@@ -812,6 +1002,14 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      if (isStrictWhitelistMode()) {
+        return sendJson(res, 403, {
+          status: 'whitelist_only',
+          error: 'WHITELIST_ONLY',
+          message: '当前为严格预录白名单模式，仅允许组长提前录入的邮箱自动加入'
+        });
+      }
+
       db.prepare(`
         INSERT INTO pending_enrollments (account_hash, masked_email, device_hash, client_version, first_seen_at, last_seen_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -942,6 +1140,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 429, { error: 'RATE_LIMITED' });
       }
 
+      await verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash: topDeviceHash, ts });
+
       const upsertStmt = db.prepare(`
         INSERT INTO usage_buckets (
           group_id, member_id, device_hash, ts_bucket, model, thinking_tier, tier_source,
@@ -957,17 +1157,22 @@ const server = http.createServer(async (req, res) => {
           request_count = excluded.request_count,
           tier_source = excluded.tier_source,
           updated_at = excluded.updated_at
-        WHERE excluded.request_count > usage_buckets.request_count
-           OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens)
-              > (usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens)
-           OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens
-               = usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens
-               AND excluded.cache_read_tokens > usage_buckets.cache_read_tokens)
+        WHERE usage_buckets.ts_bucket >= (excluded.updated_at - 7200)
+          AND (
+            excluded.request_count > usage_buckets.request_count
+            OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens)
+               > (usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens)
+            OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens
+                = usage_buckets.input_tokens + usage_buckets.output_tokens + usage_buckets.thinking_tokens
+                AND excluded.cache_read_tokens > usage_buckets.cache_read_tokens)
+          )
       `);
 
       const billingStart = getGroupBillingStartAt(member.group_id);
       const billingStartBucket = Math.floor(billingStart / 300) * 300;
       let accepted = 0;
+      let tierTamperSample = null;
+      let impossibleSample = null;
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(`
@@ -983,15 +1188,29 @@ const server = http.createServer(async (req, res) => {
           const alignedBucket = Math.floor(rawTs / 300) * 300;
           if (alignedBucket < billingStartBucket) continue;
 
-          const tier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
+          const reportedTier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
           const model = sanitizeIdent(b.model, 'unknown');
           const devHash = sanitizeIdent(b.device_hash || topDeviceHash, 'default').slice(0, 32);
           const inTok = safeNonNegInt(b.input_tokens);
           const outTok = safeNonNegInt(b.output_tokens);
           const thinkTok = safeNonNegInt(b.thinking_tokens);
           const cacheTok = safeNonNegInt(b.cache_read_tokens);
-          const reqCnt = safeNonNegInt(b.request_count);
-          if (inTok + outTok + thinkTok + cacheTok === 0) continue;
+          const reqCnt = Math.max(1, safeNonNegInt(b.request_count));
+          const totTok = inTok + outTok + thinkTok;
+          if (totTok + cacheTok === 0) continue;
+
+          // 单桶物理上限熔断（防恶意伪造天文数字）
+          if (totTok > 20_000_000 || reqCnt > 500) {
+            if (!impossibleSample) impossibleSample = { model, totTok, reqCnt, alignedBucket };
+            continue;
+          }
+
+          // 重度谎报轻度交叉反校验与强制纠正
+          const tierChk = crossCheckTierAgainstSignals(reportedTier, model, thinkTok, reqCnt);
+          const tier = tierChk.finalTier;
+          if (tierChk.tampered && !tierTamperSample) {
+            tierTamperSample = { model, reportedTier, correctedTier: tier, thinkTok, reqCnt };
+          }
 
           const weighted = calcWeightedUnits(model, inTok, outTok, thinkTok, cacheTok);
           upsertStmt.run(
@@ -1007,7 +1226,7 @@ const server = http.createServer(async (req, res) => {
             thinkTok,
             cacheTok,
             weighted,
-            Math.max(1, reqCnt),
+            reqCnt,
             ts
           );
           accepted++;
@@ -1018,8 +1237,32 @@ const server = http.createServer(async (req, res) => {
         throw txErr;
       }
 
+      if (impossibleSample) {
+        await recordTamperEvent({
+          group_id: member.group_id,
+          member_id: member.member_id,
+          display_name: member.display_name,
+          device_hash: topDeviceHash,
+          event_type: 'IMPOSSIBLE_VOLUME',
+          summary: `成员 ${member.display_name} 单 5 分钟桶上报异常超高数值 (${impossibleSample.totTok.toLocaleString()} tok / ${impossibleSample.reqCnt} 次)，已熔断拒收！`,
+          evidence: impossibleSample
+        });
+      }
+      if (tierTamperSample) {
+        await recordTamperEvent({
+          group_id: member.group_id,
+          member_id: member.member_id,
+          display_name: member.display_name,
+          device_hash: topDeviceHash,
+          event_type: 'TIER_DOWNGRADE_TAMPER',
+          summary: `成员 ${member.display_name} 疑似将重度思考 (${tierTamperSample.correctedTier}) 谎报为 ${tierTamperSample.reportedTier}（模型 ${tierTamperSample.model}，思考 ${tierTamperSample.thinkTok} tok），服务端已强制纠正并留证！`,
+          evidence: tierTamperSample
+        });
+      }
+
       await trackDeviceAndDetectSharing({ member, deviceHash: topDeviceHash, seenAccountCount, accountSwitches24h, ts });
-      if (body.official_quotas) {
+      // 官方配额组长权威锁：仅授信设备（默认组长本机）上报的官方余量才写入家庭组顶部大卡片
+      if (body.official_quotas && Number(member.is_trusted_quota_source || 0) === 1) {
         await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
       }
 
@@ -1269,11 +1512,30 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, deleted_member_id: memberId });
     }
 
+    if (req.method === 'POST' && url.pathname === '/admin/settings') {
+      const body = await readBody(req);
+      const ts = nowSec();
+      if (body.strict_whitelist_mode !== undefined) {
+        const val = body.strict_whitelist_mode ? '1' : '0';
+        db.prepare(`
+          INSERT INTO system_settings (key, value, updated_at) VALUES ('strict_whitelist_mode', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(val, ts);
+      }
+      return sendJson(res, 200, { ok: true, strict_whitelist_mode: isStrictWhitelistMode() });
+    }
+
     if (req.method === 'POST' && url.pathname === '/admin/members/toggle') {
       const body = await readBody(req);
       const memberId = String(body.member_id || '').trim();
       const target = db.prepare(`SELECT * FROM members WHERE member_id = ?`).get(memberId);
       if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+
+      if (body.toggle_quota_trust) {
+        const nextTrust = Number(target.is_trusted_quota_source || 0) === 1 ? 0 : 1;
+        db.prepare(`UPDATE members SET is_trusted_quota_source = ? WHERE member_id = ?`).run(nextTrust, memberId);
+        return sendJson(res, 200, { ok: true, member_id: memberId, is_trusted_quota_source: nextTrust });
+      }
 
       if (body.allow_reclaim) {
         db.prepare(`UPDATE members SET allow_auto_claim = 1, active = 1 WHERE member_id = ?`).run(memberId);
@@ -1449,6 +1711,7 @@ const server = http.createServer(async (req, res) => {
           m.display_name,
           m.active,
           m.allow_auto_claim,
+          m.is_trusted_quota_source,
           m.allowed_account_hash,
           m.last_heartbeat_at,
           m.last_client_version,
@@ -1617,6 +1880,16 @@ const server = http.createServer(async (req, res) => {
 
       const activeReportedMemberCount = rawLeaderboard.filter(m => m.active && m.last_heartbeat_at).length;
 
+      const tamperCountMap = new Map();
+      for (const r of db.prepare(`
+        SELECT member_id, COUNT(*) AS cnt
+        FROM tamper_logs
+        WHERE group_id = ? AND created_at >= ?
+        GROUP BY member_id
+      `).all(groupId, since7d)) {
+        tamperCountMap.set(r.member_id, Number(r.cnt || 0));
+      }
+
       const leaderboard = rawLeaderboard.map(m => {
         const share5h = totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0;
         const share7d = totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0;
@@ -1650,7 +1923,8 @@ const server = http.createServer(async (req, res) => {
           est_official_7d_used_pct: estWeekly.used_pct !== null ? Number((estWeekly.used_pct * share7d / 100).toFixed(1)) : null,
           pools_usage: poolsUsage,
           active_devices_24h: devCountMap.get(m.member_id) || 0,
-          shared_host_peers: sharedHostMap.get(m.member_id) || 0
+          shared_host_peers: sharedHostMap.get(m.member_id) || 0,
+          tamper_count_7d: tamperCountMap.get(m.member_id) || 0
         };
       });
 
@@ -1695,12 +1969,18 @@ const server = http.createServer(async (req, res) => {
         account_hash_prefix: e.account_hash.slice(0, 8)
       }));
 
+      const tamperLogs = db.prepare(`
+        SELECT * FROM tamper_logs WHERE group_id = ? ORDER BY created_at DESC LIMIT 50
+      `).all(groupId);
+
       return sendJson(res, 200, {
         group_id: groupId,
         window_hours: hours,
+        strict_whitelist_mode: isStrictWhitelistMode(),
         group_info: groupInfo,
         all_groups: allGroups,
         pending_enrollments: pendingEnrollments,
+        tamper_logs: tamperLogs,
         rules: getGroupRules(groupId),
         family_pools: {
           active_reported_members: activeReportedMemberCount,
@@ -2092,5 +2372,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.8 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.9 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

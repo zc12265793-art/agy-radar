@@ -22,6 +22,7 @@ if (![...grpInput.options].some(o => o.value === savedGrp)) {
 grpInput.value = savedGrp;
 
 let allGroupsCache = [{ group_id: savedGrp, name: savedGrp }];
+let currentStrictWhitelist = true;
 
 const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const localYM = (d = new Date()) => localYMD(d).slice(0, 7);
@@ -129,6 +130,8 @@ async function loadDashboard({ silent = false } = {}) {
     }
 
     const pending = data.pending_enrollments || [];
+    currentStrictWhitelist = data.strict_whitelist_mode !== false;
+    updateWhitelistUi();
     const enrollBtn = document.getElementById('enrollBtn');
     if (enrollBtn) {
       enrollBtn.textContent = pending.length > 0 ? `📩 入组申请 (${pending.length})` : '📩 入组申请';
@@ -175,6 +178,7 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     const dotCls = !m.active ? 'off' : !alive ? 'off' : m.last_account_mode === 'personal_standby' ? 'standby' : 'on';
     const stTitle = !m.active ? '已停用' : !alive ? (ago === null ? '未连接' : `失联${ago}m`) : m.last_account_mode === 'personal_standby' ? '⏸ 切个人号·免计' : `在线 ${ago}m前`;
     const hashTag = m.account_hash_prefix ? `<span class="badge green" title="已绑定邮箱 SHA-256 哈希防串号">🔒 ${esc(m.account_hash_prefix)}</span>` : '';
+    const trustTag = Number(m.is_trusted_quota_source || 0) === 1 ? `<span class="badge green" title="授信设备：仅此设备可更新官方 5h/周余量">👑 余量授信</span>` : '';
 
     const poolBlocks = poolKeys.map(pk => {
       const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: 0, tokens_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: 0 };
@@ -198,6 +202,7 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     }).join('');
 
     const risks = [];
+    if (Number(m.tamper_count_7d || 0) > 0) risks.push(`<span class="badge red">🛡️ 疑似篡改 ${m.tamper_count_7d}次</span>`);
     if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
     if (Number(m.shared_host_peers || 0) >= 1) risks.push(`<span class="badge red">💻 同机双号</span>`);
     if (Number(m.last_seen_account_count || 1) >= 2) risks.push(`<span class="badge amber">🔀 切号${m.last_account_switches_24h || 0}次</span>`);
@@ -208,7 +213,7 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
         <span class="muted">${esc(stTitle)}</span>
       </div>
       ${poolBlocks}
-      <div class="risk-row">${hashTag}${risks.join('')}</div>
+      <div class="risk-row">${trustTag}${hashTag}${risks.join('')}</div>
     </div>`;
   }).join('');
 }
@@ -406,6 +411,13 @@ function renderAuditDrawer(data) {
   document.getElementById('alertsList').innerHTML = al.length
     ? al.map(a => `<div class="alert-item"><div><strong>[${esc(a.alert_type)}]</strong> ${esc(a.message)}</div><span class="muted">${new Date(a.created_at * 1000).toLocaleString()}</span></div>`).join('')
     : '<div class="muted">当前无未读异常告警 ✅</div>';
+  const tLogs = data.tamper_logs || [];
+  const tEl = document.getElementById('tamperLogsList');
+  if (tEl) {
+    tEl.innerHTML = tLogs.length
+      ? tLogs.map(t => `<div class="alert-item" style="border-left-color:#ec4899;background:rgba(236,72,153,.13);"><div><strong>[${esc(t.event_type)}]</strong> ${esc(t.summary)} <span class="muted">(设备 ${esc(t.device_hash || '-')})</span></div><span class="muted">${new Date(t.created_at * 1000).toLocaleString()}</span></div>`).join('')
+      : '<div class="muted">暂无防篡改异常记录，所有已上报客户端指纹与签名正常 ✅</div>';
+  }
   if (data.rules) {
     document.getElementById('r5hShare').value = data.rules.max_member_5h_share_pct || '';
     document.getElementById('r7dShare').value = data.rules.max_member_7d_share_pct || '';
@@ -522,24 +534,53 @@ async function rejectEnroll(id) {
   loadDashboard({ silent: true });
 }
 
+function updateWhitelistUi() {
+  const btn = document.getElementById('whitelistToggleBtn');
+  const hint = document.getElementById('whitelistHint');
+  if (btn) btn.textContent = currentStrictWhitelist ? '🔒 严格白名单：开' : '🔓 接收新申请：开';
+  if (hint) {
+    hint.textContent = currentStrictWhitelist
+      ? '当前为严格预录白名单模式：仅认后台已预录邮箱，陌生人发来的入组申请会被直接 403 拒收（彻底防刷假申请）。'
+      : '当前已临时开放接收陌生申请：未预录成员装完插件会出现在下方列表等你审批，批完建议重新开启严格白名单。';
+  }
+}
+
+async function toggleStrictWhitelist() {
+  const next = !currentStrictWhitelist;
+  const res = await fetch('/admin/settings', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ strict_whitelist_mode: next })
+  });
+  if (!res.ok) return alert('切换白名单模式失败');
+  currentStrictWhitelist = next;
+  updateWhitelistUi();
+  loadDashboard({ silent: true });
+}
+
 function renderManageList(members) {
   const curGrp = grpInput.value || 'my-family';
   const otherGroups = (allGroupsCache || []).filter(g => g.group_id !== curGrp);
   document.getElementById('memberManageList').innerHTML = members.map(m => {
     const claimTxt = Number(m.allow_auto_claim) === 1 ? '待自动认领' : '已认领锁定';
+    const isTrusted = Number(m.is_trusted_quota_source || 0) === 1;
     const moveSel = otherGroups.length
       ? `<select id="mv_${esc(m.member_id)}" style="padding:4px 6px;font-size:11.5px;"><option value="">调至其他组...</option>${otherGroups.map(g => `<option value="${esc(g.group_id)}">${esc(g.name || g.group_id)}</option>`).join('')}</select><button class="btn xs ghost" onclick="moveMember('${esc(m.member_id)}')">调组</button>`
       : '';
     return `<div class="manage-row" style="flex-wrap:wrap;gap:6px;">
-      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用' : '停用'} · ${claimTxt}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
+      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用' : '停用'} · ${claimTxt}${isTrusted ? ' · 👑余量授信' : ''}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
       <div class="controls">
         ${moveSel}
+        <button class="btn xs ghost" onclick="toggleQuotaTrust('${esc(m.member_id)}')" title="仅授信设备可更新全组官方 5h/周剩余 %">${isTrusted ? '取消授信' : '设为余量授信'}</button>
         <button class="btn xs ghost" onclick="allowReclaim('${esc(m.member_id)}')" title="换机或重装插件时开放一次自动认领">允许重领</button>
         <button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button>
         <button class="btn xs" style="background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.45);color:#fca5a5;" onclick="deleteMember('${esc(m.member_id)}','${esc(m.display_name)}')">删除</button>
       </div>
     </div>`;
   }).join('');
+}
+
+async function toggleQuotaTrust(member_id) {
+  const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id, toggle_quota_trust: true }) });
+  if (res.ok) loadDashboard({ silent: true });
 }
 
 async function allowReclaim(member_id) {

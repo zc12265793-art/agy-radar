@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v0.8 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=0.8.0" />
+  <title>agy-radar v0.9 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=0.9.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v0.8</small></h1>
+          <h1>agy-radar <small>v0.9</small></h1>
           <div class="sub" id="syncBanner">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
         </div>
       </div>
@@ -125,9 +125,12 @@
       <div class="drawer-box">
         <div class="drawer-head">
           <h3>📩 新成员入组申请审批</h3>
-          <button class="btn xs ghost" onclick="toggleDrawer('enrollDrawer')">关闭</button>
+          <div class="controls">
+            <button class="btn xs primary" id="whitelistToggleBtn" onclick="toggleStrictWhitelist()">🔒 严格白名单：开</button>
+            <button class="btn xs ghost" onclick="toggleDrawer('enrollDrawer')">关闭</button>
+          </div>
         </div>
-        <div class="muted" style="margin-bottom:10px;">未提前预录邮箱的成员装好插件后会自动出现在这里，选定目标家庭组并点「批准」，插件下一轮同步即自动归组上线。</div>
+        <div class="muted" id="whitelistHint" style="margin-bottom:10px;">当前为严格预录白名单模式：陌生人发来的入组申请将被直接 403 拒收（防刷假信息）。</div>
         <div id="enrollList"></div>
       </div>
     </div>
@@ -143,6 +146,8 @@
           </div>
         </div>
         <div id="alertsList"></div>
+        <h4 style="margin:14px 0 8px;font-size:13px;color:#f87171;">🛡️ 防篡改永久取证日志（检测修改插件源码 / 抓包改数 / 谎报档位）</h4>
+        <div id="tamperLogsList"></div>
         <h4 style="margin:14px 0 8px;font-size:13px;color:var(--muted);">🤖 Muse 群提醒与超额预警规则（不拦截，仅告警通知）</h4>
         <div class="controls" style="margin-bottom:8px;">
           <input id="r5hShare" type="number" min="0" max="100" placeholder="单人5h占比上限%(0=关)" style="width:165px;" />
@@ -161,6 +166,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=0.8.0"></script>
+  <script src="/admin/admin.js?v=0.9.0"></script>
 </body>
 </html>
