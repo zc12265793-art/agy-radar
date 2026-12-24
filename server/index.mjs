@@ -116,6 +116,16 @@ db.exec(`
     webhook_url TEXT DEFAULT '',
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS pending_enrollments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_hash TEXT NOT NULL UNIQUE,
+    masked_email TEXT DEFAULT '',
+    device_hash TEXT NOT NULL,
+    client_version TEXT DEFAULT '',
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+  );
 `);
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
@@ -133,10 +143,15 @@ for (const sql of [
   `ALTER TABLE members ADD COLUMN last_account_mode TEXT DEFAULT 'unknown'`,
   `ALTER TABLE members ADD COLUMN last_seen_account_count INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN last_account_switches_24h INTEGER DEFAULT 0`,
+  `ALTER TABLE members ADD COLUMN allow_auto_claim INTEGER DEFAULT 1`,
   `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`
 ]) {
   try { db.exec(sql); } catch {}
 }
+
+// 已经正常上报过心跳的存量成员自动锁定一次性认领开关，防止被二次套领
+db.exec(`UPDATE members SET allow_auto_claim = 0 WHERE last_heartbeat_at IS NOT NULL AND allow_auto_claim IS NULL`);
+db.exec(`UPDATE members SET allow_auto_claim = 1 WHERE last_heartbeat_at IS NULL AND allow_auto_claim IS NULL`);
 
 // 补齐高频查询复合索引，彻底消除全表扫描
 db.exec(`
@@ -740,6 +755,79 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, min_client_version: MIN_CLIENT_VERSION });
     }
 
+    // 零配置自动认领 & 未知成员入组申请入口（免 Token，按 IP 限流 + 一次性认领防抢注）
+    if (req.method === 'POST' && url.pathname === '/v1/auto-enroll') {
+      const enrollIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+      if (!checkRateLimit(`enroll:${enrollIp}`, 15, 60_000)) {
+        return sendJson(res, 429, { error: 'RATE_LIMITED' });
+      }
+      const body = await readBody(req);
+      const accountHash = String(body.account_hash || '').trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(accountHash)) {
+        return sendJson(res, 400, { error: 'INVALID_ACCOUNT_HASH' });
+      }
+      const deviceHash = sanitizeIdent(body.device_hash, 'unknown').slice(0, 32);
+      const clientVer = sanitizeIdent(body.client_version, '0.0.0');
+      const maskedEmail = String(body.masked_email || '').replace(/[<>"'`\r\n]/g, '').trim().slice(0, 64);
+      const ts = nowSec();
+
+      const matched = db.prepare(`
+        SELECT * FROM members WHERE allowed_account_hash = ? AND active = 1
+        ORDER BY allow_auto_claim DESC, created_at DESC LIMIT 1
+      `).get(accountHash);
+
+      if (matched) {
+        if (Number(matched.allow_auto_claim || 0) === 1) {
+          const rawMemberToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const changed = db.prepare(`
+              UPDATE members
+              SET member_token_hash = ?, allow_auto_claim = 0, last_client_version = ?, last_heartbeat_at = COALESCE(last_heartbeat_at, ?)
+              WHERE member_id = ? AND allow_auto_claim = 1
+            `).run(sha256(rawMemberToken), clientVer, ts, matched.member_id);
+            db.prepare(`DELETE FROM pending_enrollments WHERE account_hash = ?`).run(accountHash);
+            db.exec('COMMIT');
+            if (!changed.changes) {
+              return sendJson(res, 200, { status: 'already_claimed', message: '该邮箱已被认领锁定，如需换机请联系组长点击「允许重领」' });
+            }
+          } catch (e) {
+            try { db.exec('ROLLBACK'); } catch {}
+            throw e;
+          }
+          return sendJson(res, 200, {
+            status: 'claimed',
+            group_id: matched.group_id,
+            member_id: matched.member_id,
+            display_name: matched.display_name,
+            bound_account_hash: accountHash,
+            member_token: rawMemberToken,
+            billing_start_at: getGroupBillingStartAt(matched.group_id)
+          });
+        }
+        return sendJson(res, 200, {
+          status: 'already_claimed',
+          group_id: matched.group_id,
+          message: '该邮箱已认领锁定，如需换机重装请联系组长在后台点击「允许重领」'
+        });
+      }
+
+      db.prepare(`
+        INSERT INTO pending_enrollments (account_hash, masked_email, device_hash, client_version, first_seen_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_hash) DO UPDATE SET
+          masked_email = CASE WHEN excluded.masked_email != '' THEN excluded.masked_email ELSE pending_enrollments.masked_email END,
+          device_hash = excluded.device_hash,
+          client_version = excluded.client_version,
+          last_seen_at = excluded.last_seen_at
+      `).run(accountHash, maskedEmail, deviceHash, clientVer, ts, ts);
+
+      return sendJson(res, 200, {
+        status: 'pending',
+        message: '已向组长提交入组申请，等待在后台分配所属家庭组'
+      });
+    }
+
     if (req.method === 'GET' && url.pathname === '/install/radar-agent.mjs') {
       const agentPath = path.resolve(import.meta.dirname, '..', 'client', 'radar-agent.mjs');
       if (!fs.existsSync(agentPath)) return sendJson(res, 404, { error: 'AGENT_SCRIPT_NOT_FOUND' });
@@ -1043,8 +1131,9 @@ const server = http.createServer(async (req, res) => {
 
       if (existing) {
         db.prepare(`
-          UPDATE members SET display_name = ?, member_token_hash = ?, active = 1 WHERE member_id = ?
+          UPDATE members SET display_name = ?, member_token_hash = ?, active = 1, allow_auto_claim = 1 WHERE member_id = ?
         `).run(displayName, sha256(rawMemberToken), existing.member_id);
+        db.prepare(`DELETE FROM pending_enrollments WHERE account_hash = ?`).run(accountHash);
         return sendJson(res, 200, {
           member_id: existing.member_id,
           group_id: groupId,
@@ -1057,9 +1146,10 @@ const server = http.createServer(async (req, res) => {
 
       const memberId = 'mem_' + crypto.randomBytes(8).toString('hex');
       db.prepare(`
-        INSERT INTO members (member_id, group_id, display_name, member_token_hash, allowed_account_hash, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO members (member_id, group_id, display_name, member_token_hash, allowed_account_hash, allow_auto_claim, created_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?)
       `).run(memberId, groupId, displayName, sha256(rawMemberToken), accountHash, ts);
+      db.prepare(`DELETE FROM pending_enrollments WHERE account_hash = ?`).run(accountHash);
 
       return sendJson(res, 201, {
         member_id: memberId,
@@ -1068,6 +1158,95 @@ const server = http.createServer(async (req, res) => {
         allowed_account_hash: accountHash,
         member_token: rawMemberToken
       });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/groups') {
+      const body = await readBody(req);
+      const groupId = sanitizeIdent(body.group_id, '');
+      const name = String(body.name || groupId).trim().slice(0, 40);
+      if (!groupId || groupId === 'unknown') {
+        return sendJson(res, 400, { error: '家庭组 ID 仅支持字母、数字、短横线、下划线（如 family-2）' });
+      }
+      const ts = nowSec();
+      db.prepare(`
+        INSERT INTO groups (group_id, name, billing_start_at, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(group_id) DO UPDATE SET name = excluded.name
+      `).run(groupId, name || groupId, DEFAULT_BILLING_START_AT, ts);
+      return sendJson(res, 201, { ok: true, group_id: groupId, name: name || groupId });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/enrollments/approve') {
+      const body = await readBody(req);
+      const enrollId = Number(body.enrollment_id);
+      const targetGroupId = sanitizeIdent(body.group_id, 'my-family');
+      const displayName = String(body.display_name || '').trim().slice(0, 40);
+      if (!Number.isFinite(enrollId) || !displayName) {
+        return sendJson(res, 400, { error: 'enrollment_id 与 display_name 必填' });
+      }
+      const enr = db.prepare(`SELECT * FROM pending_enrollments WHERE id = ?`).get(enrollId);
+      if (!enr) return sendJson(res, 404, { error: 'ENROLLMENT_NOT_FOUND' });
+
+      const ts = nowSec();
+      const rawMemberToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
+      const memberId = 'mem_' + crypto.randomBytes(8).toString('hex');
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)`)
+          .run(targetGroupId, targetGroupId, DEFAULT_BILLING_START_AT, ts);
+        const dup = db.prepare(`SELECT member_id FROM members WHERE allowed_account_hash = ? LIMIT 1`).get(enr.account_hash);
+        if (dup) {
+          db.prepare(`UPDATE members SET group_id = ?, display_name = ?, active = 1, allow_auto_claim = 1 WHERE member_id = ?`)
+            .run(targetGroupId, displayName, dup.member_id);
+        } else {
+          db.prepare(`
+            INSERT INTO members (member_id, group_id, display_name, member_token_hash, allowed_account_hash, allow_auto_claim, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+          `).run(memberId, targetGroupId, displayName, sha256(rawMemberToken), enr.account_hash, ts);
+        }
+        db.prepare(`DELETE FROM pending_enrollments WHERE id = ?`).run(enrollId);
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+      return sendJson(res, 200, { ok: true, group_id: targetGroupId, display_name: displayName });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/enrollments/reject') {
+      const body = await readBody(req);
+      const enrollId = Number(body.enrollment_id);
+      if (!Number.isFinite(enrollId)) return sendJson(res, 400, { error: 'enrollment_id 必填' });
+      db.prepare(`DELETE FROM pending_enrollments WHERE id = ?`).run(enrollId);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/members/move') {
+      const body = await readBody(req);
+      const memberId = String(body.member_id || '').trim();
+      const targetGroupId = sanitizeIdent(body.target_group_id, '');
+      if (!memberId || !targetGroupId || targetGroupId === 'unknown') {
+        return sendJson(res, 400, { error: 'member_id 与 target_group_id 必填' });
+      }
+      const target = db.prepare(`SELECT * FROM members WHERE member_id = ?`).get(memberId);
+      if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+
+      const ts = nowSec();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)`)
+          .run(targetGroupId, targetGroupId, DEFAULT_BILLING_START_AT, ts);
+        db.prepare(`UPDATE members SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`UPDATE OR IGNORE usage_buckets SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`UPDATE OR IGNORE member_devices SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`UPDATE alerts SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+      return sendJson(res, 200, { ok: true, member_id: memberId, group_id: targetGroupId });
     }
 
     if (req.method === 'POST' && url.pathname === '/admin/members/delete') {
@@ -1096,9 +1275,14 @@ const server = http.createServer(async (req, res) => {
       const target = db.prepare(`SELECT * FROM members WHERE member_id = ?`).get(memberId);
       if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
 
+      if (body.allow_reclaim) {
+        db.prepare(`UPDATE members SET allow_auto_claim = 1, active = 1 WHERE member_id = ?`).run(memberId);
+        return sendJson(res, 200, { ok: true, member_id: memberId, allow_auto_claim: 1 });
+      }
+
       if (body.rotate_token) {
         const newToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
-        db.prepare(`UPDATE members SET member_token_hash = ?, active = 1 WHERE member_id = ?`)
+        db.prepare(`UPDATE members SET member_token_hash = ?, active = 1, allow_auto_claim = 1 WHERE member_id = ?`)
           .run(sha256(newToken), memberId);
         return sendJson(res, 200, {
           ok: true,
@@ -1264,6 +1448,7 @@ const server = http.createServer(async (req, res) => {
           m.member_id,
           m.display_name,
           m.active,
+          m.allow_auto_claim,
           m.allowed_account_hash,
           m.last_heartbeat_at,
           m.last_client_version,
@@ -1495,10 +1680,27 @@ const server = http.createServer(async (req, res) => {
         SELECT * FROM alerts WHERE group_id = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 50
       `).all(groupId);
 
+      const allGroups = db.prepare(`
+        SELECT g.group_id, g.name, g.billing_start_at,
+          (SELECT COUNT(*) FROM members m WHERE m.group_id = g.group_id AND m.active = 1) AS active_members
+        FROM groups g
+        ORDER BY g.created_at ASC
+      `).all();
+      const pendingEnrollments = db.prepare(`
+        SELECT id, account_hash, masked_email, device_hash, client_version, first_seen_at, last_seen_at
+        FROM pending_enrollments
+        ORDER BY last_seen_at DESC LIMIT 50
+      `).all().map(e => ({
+        ...e,
+        account_hash_prefix: e.account_hash.slice(0, 8)
+      }));
+
       return sendJson(res, 200, {
         group_id: groupId,
         window_hours: hours,
         group_info: groupInfo,
+        all_groups: allGroups,
+        pending_enrollments: pendingEnrollments,
         rules: getGroupRules(groupId),
         family_pools: {
           active_reported_members: activeReportedMemberCount,
@@ -1890,5 +2092,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.7 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.8 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

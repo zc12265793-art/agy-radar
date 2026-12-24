@@ -12,7 +12,16 @@ const fmtK = (n) => {
 const keyInput = document.getElementById('adminKey');
 const grpInput = document.getElementById('groupId');
 keyInput.value = sessionStorage.getItem('radar_admin_key') || '';
-grpInput.value = sessionStorage.getItem('radar_group_id') || 'my-family';
+const savedGrp = sessionStorage.getItem('radar_group_id') || 'my-family';
+if (![...grpInput.options].some(o => o.value === savedGrp)) {
+  const opt = document.createElement('option');
+  opt.value = savedGrp;
+  opt.textContent = savedGrp;
+  grpInput.appendChild(opt);
+}
+grpInput.value = savedGrp;
+
+let allGroupsCache = [{ group_id: savedGrp, name: savedGrp }];
 
 const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const localYM = (d = new Date()) => localYMD(d).slice(0, 7);
@@ -109,6 +118,23 @@ async function loadDashboard({ silent = false } = {}) {
     lastDashData = data;
     lastDashFetchMs = Date.now();
     if (banner) banner.textContent = `上次刷新 ${new Date().toLocaleTimeString()} · 每 5 分钟自动同步`;
+
+    if (Array.isArray(data.all_groups) && data.all_groups.length) {
+      allGroupsCache = data.all_groups;
+      const curVal = grpInput.value || 'my-family';
+      grpInput.innerHTML = data.all_groups.map(g =>
+        `<option value="${esc(g.group_id)}">${esc(g.name || g.group_id)} (${g.active_members || 0}人)</option>`
+      ).join('');
+      if ([...grpInput.options].some(o => o.value === curVal)) grpInput.value = curVal;
+    }
+
+    const pending = data.pending_enrollments || [];
+    const enrollBtn = document.getElementById('enrollBtn');
+    if (enrollBtn) {
+      enrollBtn.textContent = pending.length > 0 ? `📩 入组申请 (${pending.length})` : '📩 入组申请';
+      enrollBtn.style.borderColor = pending.length > 0 ? '#f59e0b' : '';
+    }
+    renderEnrollDrawer(pending);
 
     renderOfficialPools(data.family_pools);
 
@@ -417,27 +443,121 @@ async function saveRules() {
 }
 
 function renderInviteOutput(safeTok, safeHash) {
-  const origin = location.origin;
   const repo = 'https://github.com/zc12265793-art/agy-family-monitor.git';
-  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; @{enabled=$true;server_url="${origin}";member_token="${safeTok}";bound_account_hash="${safeHash}"} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
-  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${safeTok}" "${safeHash}" > "$HOME/.config/agy-family-monitor/config.json" && chmod 600 "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  const winCmd = `git clone ${repo} "$HOME\\.gemini\\config\\plugins\\agy-family-monitor"`;
+  const unixCmd = `git clone ${repo} ~/.gemini/config/plugins/agy-family-monitor`;
   document.getElementById('inviteOut').innerHTML =
-    `<div class="muted" style="margin-top:6px;">专属成员 Token（零明文邮箱泄漏 · 已内置 SHA-256 哈希锁）：</div><code>${esc(safeTok)}</code>` +
-    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键安装新版插件并自动绑定：</div><code>${esc(winCmd)}</code>` +
-    `<div class="muted" style="margin-top:8px;">macOS / Linux 一键安装新版插件并自动绑定：</div><code>${esc(unixCmd)}</code>`;
+    `<div class="muted" style="margin-top:6px;color:#4ade80;">✅ 已预录完成！对方只需运行下面任意一行安装通用插件并启用，就会<strong>自动认领归入本家庭组</strong>（全程免填 Token）：</div>` +
+    `<div class="muted" style="margin-top:6px;">Windows PowerShell 通用安装命令：</div><code>${esc(winCmd)}</code>` +
+    `<div class="muted" style="margin-top:6px;">macOS / Linux 通用安装命令：</div><code>${esc(unixCmd)}</code>`;
+}
+
+function onGroupChange() {
+  selectedMemberId = null;
+  document.getElementById('detailPanel').style.display = 'none';
+  loadDashboard();
+}
+
+async function createGroupPrompt() {
+  const gid = prompt('请输入新家庭组 ID（字母/数字/短横线，如 family-2 或 5x-group1）：');
+  if (!gid || !gid.trim()) return;
+  const cleanId = gid.trim();
+  const gname = prompt('请输入家庭组显示名称（可直接回车使用 ID）：', cleanId);
+  const res = await fetch('/admin/groups', {
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({ group_id: cleanId, name: (gname || cleanId).trim() })
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(d.error || '新建家庭组失败');
+  if (![...grpInput.options].some(o => o.value === d.group_id)) {
+    const opt = document.createElement('option');
+    opt.value = d.group_id;
+    opt.textContent = d.name;
+    grpInput.appendChild(opt);
+  }
+  grpInput.value = d.group_id;
+  sessionStorage.setItem('radar_group_id', d.group_id);
+  onGroupChange();
+}
+
+function renderEnrollDrawer(list) {
+  const el = document.getElementById('enrollList');
+  if (!el) return;
+  if (!list.length) {
+    el.innerHTML = '<div class="muted">当前暂无待审批的新成员申请 ✅</div>';
+    return;
+  }
+  const grpOpts = (allGroupsCache || []).map(g => `<option value="${esc(g.group_id)}">${esc(g.name || g.group_id)}</option>`).join('');
+  el.innerHTML = list.map(e => `
+    <div class="manage-row" style="flex-direction:column;align-items:stretch;gap:8px;padding:10px 0;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span><strong>${esc(e.masked_email || '未知邮箱')}</strong> <span class="badge green">🔒 ${esc(e.account_hash_prefix)}</span></span>
+        <span class="muted">设备 ${esc(e.device_hash)} · ${new Date(e.last_seen_at * 1000).toLocaleTimeString()}</span>
+      </div>
+      <div class="controls">
+        <input id="enrName_${e.id}" placeholder="备注名（如：5x-小红）" style="width:150px;" />
+        <select id="enrGrp_${e.id}" style="flex:1;">${grpOpts}</select>
+        <button class="btn xs primary" onclick="approveEnroll(${e.id})">批准归组</button>
+        <button class="btn xs ghost" onclick="rejectEnroll(${e.id})">忽略</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function approveEnroll(id) {
+  const display_name = (document.getElementById(`enrName_${id}`)?.value || '').trim();
+  const group_id = document.getElementById(`enrGrp_${id}`)?.value || grpInput.value || 'my-family';
+  if (!display_name) return alert('请先填写备注名');
+  const res = await fetch('/admin/enrollments/approve', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ enrollment_id: id, group_id, display_name })
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(d.error || '审批失败');
+  alert(`已批准「${display_name}」归入 [${group_id}]！对方插件下一轮同步将自动上线。`);
+  loadDashboard({ silent: true });
+}
+
+async function rejectEnroll(id) {
+  await fetch('/admin/enrollments/reject', { method: 'POST', headers: headers(), body: JSON.stringify({ enrollment_id: id }) });
+  loadDashboard({ silent: true });
 }
 
 function renderManageList(members) {
-  document.getElementById('memberManageList').innerHTML = members.map(m =>
-    `<div class="manage-row">
-      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用中' : '已停用'}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
+  const curGrp = grpInput.value || 'my-family';
+  const otherGroups = (allGroupsCache || []).filter(g => g.group_id !== curGrp);
+  document.getElementById('memberManageList').innerHTML = members.map(m => {
+    const claimTxt = Number(m.allow_auto_claim) === 1 ? '待自动认领' : '已认领锁定';
+    const moveSel = otherGroups.length
+      ? `<select id="mv_${esc(m.member_id)}" style="padding:4px 6px;font-size:11.5px;"><option value="">调至其他组...</option>${otherGroups.map(g => `<option value="${esc(g.group_id)}">${esc(g.name || g.group_id)}</option>`).join('')}</select><button class="btn xs ghost" onclick="moveMember('${esc(m.member_id)}')">调组</button>`
+      : '';
+    return `<div class="manage-row" style="flex-wrap:wrap;gap:6px;">
+      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用' : '停用'} · ${claimTxt}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
       <div class="controls">
-        <button class="btn xs ghost" onclick="reissueMember('${esc(m.member_id)}')">重签指令</button>
+        ${moveSel}
+        <button class="btn xs ghost" onclick="allowReclaim('${esc(m.member_id)}')" title="换机或重装插件时开放一次自动认领">允许重领</button>
         <button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button>
         <button class="btn xs" style="background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.45);color:#fca5a5;" onclick="deleteMember('${esc(m.member_id)}','${esc(m.display_name)}')">删除</button>
       </div>
-    </div>`
-  ).join('');
+    </div>`;
+  }).join('');
+}
+
+async function allowReclaim(member_id) {
+  const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id, allow_reclaim: true }) });
+  if (res.ok) {
+    alert('已重新开放一次性自动认领！成员装好插件后会自动连上。');
+    loadDashboard({ silent: true });
+  }
+}
+
+async function moveMember(member_id) {
+  const sel = document.getElementById(`mv_${member_id}`);
+  const target_group_id = sel ? sel.value : '';
+  if (!target_group_id) return alert('请先在下拉框选择目标家庭组');
+  const res = await fetch('/admin/members/move', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id, target_group_id }) });
+  if (!res.ok) return alert('调组失败');
+  if (selectedMemberId === member_id) closeDetail();
+  loadDashboard({ silent: true });
 }
 
 async function toggleMember(member_id) {

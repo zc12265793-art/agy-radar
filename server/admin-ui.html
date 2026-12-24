@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v0.7 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=0.7.0" />
+  <title>agy-radar v0.8 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=0.8.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,14 +13,18 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v0.7</small></h1>
+          <h1>agy-radar <small>v0.8</small></h1>
           <div class="sub" id="syncBanner">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
         </div>
       </div>
       <div class="controls">
-        <input type="text" id="groupId" value="my-family" placeholder="家庭组 ID" class="w-sm" />
+        <select id="groupId" onchange="onGroupChange()" class="w-sm" title="切换家庭组">
+          <option value="my-family">my-family</option>
+        </select>
+        <button class="btn xs ghost" onclick="createGroupPrompt()" title="新建一个家庭组">＋建组</button>
         <input type="password" id="adminKey" placeholder="输入 ADMIN_KEY" class="w-md" />
         <button class="btn primary" onclick="loadDashboard()">刷新</button>
+        <button class="btn ghost" id="enrollBtn" onclick="toggleDrawer('enrollDrawer')">📩 入组申请</button>
         <button class="btn ghost" onclick="toggleDrawer('manageDrawer')">➕ 成员管理</button>
         <button class="btn ghost" id="alertBtn" onclick="toggleDrawer('auditDrawer')">⚖️ 对账与告警</button>
       </div>
@@ -98,20 +102,33 @@
       </div>
     </section>
 
-    <!-- 收纳抽屉 A：成员管理与签发 -->
+    <!-- 收纳抽屉 A：成员管理与预录自动归组 -->
     <div class="drawer" id="manageDrawer" style="display:none;">
       <div class="drawer-box">
         <div class="drawer-head">
-          <h3>➕ 成员管理与一键签发</h3>
+          <h3>➕ 成员管理与预录自动归组</h3>
           <button class="btn xs ghost" onclick="toggleDrawer('manageDrawer')">关闭</button>
         </div>
+        <div class="muted" style="margin-bottom:8px;">直接预录成员邮箱即可：对方安装专属插件启用后，将<strong>自动归入当前家庭组</strong>（无需手动发 Token）。</div>
         <div class="controls" style="margin-bottom:12px;">
-          <input id="mName" placeholder="备注名（如：表弟）" />
-          <input id="mEmail" placeholder="固定 Google 邮箱" style="flex:1;" />
-          <button class="btn primary" onclick="addMember()">生成安装指令</button>
+          <input id="mName" placeholder="备注名（如：5x-一号）" />
+          <input id="mEmail" placeholder="固定家庭组 Google 邮箱" style="flex:1;" />
+          <button class="btn primary" onclick="addMember()">预录进当前组</button>
         </div>
         <div id="inviteOut"></div>
         <div id="memberManageList" class="manage-list"></div>
+      </div>
+    </div>
+
+    <!-- 收纳抽屉 C：新成员自动入组申请审批 -->
+    <div class="drawer" id="enrollDrawer" style="display:none;">
+      <div class="drawer-box">
+        <div class="drawer-head">
+          <h3>📩 新成员入组申请审批</h3>
+          <button class="btn xs ghost" onclick="toggleDrawer('enrollDrawer')">关闭</button>
+        </div>
+        <div class="muted" style="margin-bottom:10px;">未提前预录邮箱的成员装好插件后会自动出现在这里，选定目标家庭组并点「批准」，插件下一轮同步即自动归组上线。</div>
+        <div id="enrollList"></div>
       </div>
     </div>
 
@@ -144,6 +161,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=0.7.1"></script>
+  <script src="/admin/admin.js?v=0.8.0"></script>
 </body>
 </html>
