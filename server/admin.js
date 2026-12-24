@@ -416,15 +416,52 @@ async function saveRules() {
   loadDashboard();
 }
 
+function renderInviteOutput(safeTok, safeHash) {
+  const origin = location.origin;
+  const repo = 'https://github.com/zc12265793-art/agy-family-monitor.git';
+  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; @{enabled=$true;server_url="${origin}";member_token="${safeTok}";bound_account_hash="${safeHash}"} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${safeTok}" "${safeHash}" > "$HOME/.config/agy-family-monitor/config.json" && chmod 600 "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  document.getElementById('inviteOut').innerHTML =
+    `<div class="muted" style="margin-top:6px;">专属成员 Token（零明文邮箱泄漏 · 已内置 SHA-256 哈希锁）：</div><code>${esc(safeTok)}</code>` +
+    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键安装新版插件并自动绑定：</div><code>${esc(winCmd)}</code>` +
+    `<div class="muted" style="margin-top:8px;">macOS / Linux 一键安装新版插件并自动绑定：</div><code>${esc(unixCmd)}</code>`;
+}
+
 function renderManageList(members) {
   document.getElementById('memberManageList').innerHTML = members.map(m =>
-    `<div class="manage-row"><span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用中' : '已停用'})</span></span><button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button></div>`
+    `<div class="manage-row">
+      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用中' : '已停用'}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
+      <div class="controls">
+        <button class="btn xs ghost" onclick="reissueMember('${esc(m.member_id)}')">重签指令</button>
+        <button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button>
+        <button class="btn xs" style="background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.45);color:#fca5a5;" onclick="deleteMember('${esc(m.member_id)}','${esc(m.display_name)}')">删除</button>
+      </div>
+    </div>`
   ).join('');
 }
 
 async function toggleMember(member_id) {
   const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id }) });
-  if (res.ok) loadDashboard();
+  if (res.ok) loadDashboard({ silent: true });
+}
+
+async function reissueMember(member_id) {
+  const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id, rotate_token: true }) });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(d.error || '重签失败');
+  const safeHash = /^[a-f0-9]{64}$/.test(d.allowed_account_hash || '') ? d.allowed_account_hash : '';
+  const safeTok = /^rdr_[a-f0-9]{48}$/.test(d.member_token || '') ? d.member_token : '';
+  if (!safeHash || !safeTok) return alert('凭证格式异常');
+  renderInviteOutput(safeTok, safeHash);
+  loadDashboard({ silent: true });
+}
+
+async function deleteMember(member_id, name) {
+  if (!confirm(`确定永久删除成员「${name}」及其所有上报记录吗？`)) return;
+  const res = await fetch('/admin/members/delete', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id }) });
+  if (!res.ok) return alert('删除失败');
+  if (selectedMemberId === member_id) closeDetail();
+  loadDashboard({ silent: true });
 }
 
 async function addMember() {
@@ -434,17 +471,10 @@ async function addMember() {
   const res = await fetch('/admin/members', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id, display_name, email_or_hash }) });
   const d = await res.json();
   if (!res.ok) return alert(d.error);
-  const origin = location.origin;
-  const repo = 'https://github.com/zc12265793-art/agy-family-monitor.git';
   const safeHash = /^[a-f0-9]{64}$/.test(d.allowed_account_hash || '') ? d.allowed_account_hash : '';
   const safeTok = /^rdr_[a-f0-9]{48}$/.test(d.member_token || '') ? d.member_token : '';
   if (!safeHash || !safeTok) return alert('服务端返回凭证格式异常');
-  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; @{enabled=$true;server_url="${origin}";member_token="${safeTok}";bound_account_hash="${safeHash}"} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
-  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${safeTok}" "${safeHash}" > "$HOME/.config/agy-family-monitor/config.json" && chmod 600 "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
-  document.getElementById('inviteOut').innerHTML =
-    `<div class="muted" style="margin-top:6px;">专属成员 Token（零明文邮箱泄漏 · 已内置 SHA-256 哈希锁）：</div><code>${esc(safeTok)}</code>` +
-    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键安装新版插件并自动绑定：</div><code>${esc(winCmd)}</code>` +
-    `<div class="muted" style="margin-top:8px;">macOS / Linux 一键安装新版插件并自动绑定：</div><code>${esc(unixCmd)}</code>`;
+  renderInviteOutput(safeTok, safeHash);
   loadDashboard({ silent: true });
 }
 

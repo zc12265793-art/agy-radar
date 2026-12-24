@@ -1028,15 +1028,34 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: '请填写合法的 Google 邮箱或 64 位 SHA-256 哈希' });
       }
 
-      const accountHash = /^[a-f0-9]{64}$/.test(emailOrHash) ? emailOrHash : sha256(emailOrHash);
+      const accountHash = isValidHash ? emailOrHash : sha256(emailOrHash);
       const rawMemberToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
-      const memberId = 'mem_' + crypto.randomBytes(8).toString('hex');
       const ts = nowSec();
 
       db.prepare(`
-        INSERT OR IGNORE INTO groups (group_id, name, created_at) VALUES (?, ?, ?)
-      `).run(groupId, groupId, ts);
+        INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)
+      `).run(groupId, groupId, DEFAULT_BILLING_START_AT, ts);
 
+      // 同一家庭组内若该邮箱哈希已存在，则更新备注名、重新启用并轮换 Token，避免产生重复成员
+      const existing = db.prepare(`
+        SELECT member_id FROM members WHERE group_id = ? AND allowed_account_hash = ? ORDER BY active DESC, created_at DESC LIMIT 1
+      `).get(groupId, accountHash);
+
+      if (existing) {
+        db.prepare(`
+          UPDATE members SET display_name = ?, member_token_hash = ?, active = 1 WHERE member_id = ?
+        `).run(displayName, sha256(rawMemberToken), existing.member_id);
+        return sendJson(res, 200, {
+          member_id: existing.member_id,
+          group_id: groupId,
+          display_name: displayName,
+          allowed_account_hash: accountHash,
+          member_token: rawMemberToken,
+          reused_existing: true
+        });
+      }
+
+      const memberId = 'mem_' + crypto.randomBytes(8).toString('hex');
       db.prepare(`
         INSERT INTO members (member_id, group_id, display_name, member_token_hash, allowed_account_hash, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -1051,6 +1070,26 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === 'POST' && url.pathname === '/admin/members/delete') {
+      const body = await readBody(req);
+      const memberId = String(body.member_id || '').trim();
+      const target = db.prepare(`SELECT * FROM members WHERE member_id = ?`).get(memberId);
+      if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(`DELETE FROM usage_buckets WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM member_devices WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM alerts WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM members WHERE member_id = ?`).run(memberId);
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+      return sendJson(res, 200, { ok: true, deleted_member_id: memberId });
+    }
+
     if (req.method === 'POST' && url.pathname === '/admin/members/toggle') {
       const body = await readBody(req);
       const memberId = String(body.member_id || '').trim();
@@ -1061,7 +1100,12 @@ const server = http.createServer(async (req, res) => {
         const newToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
         db.prepare(`UPDATE members SET member_token_hash = ?, active = 1 WHERE member_id = ?`)
           .run(sha256(newToken), memberId);
-        return sendJson(res, 200, { ok: true, member_id: memberId, member_token: newToken });
+        return sendJson(res, 200, {
+          ok: true,
+          member_id: memberId,
+          allowed_account_hash: target.allowed_account_hash,
+          member_token: newToken
+        });
       }
 
       const nextActive = target.active === 1 ? 0 : 1;
