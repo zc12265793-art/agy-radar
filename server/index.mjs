@@ -381,35 +381,92 @@ function buildMuseEvaluation(groupId) {
     }
   }
 
-  const lines = [
-    `🛰️ 家庭组 [${groupId}] 额度播报`,
-    `• Gemini 池：5h 剩 ${rem5h !== null ? rem5h + '%' : '待同步'} ｜ 周池剩 ${remWk !== null ? remWk + '%' : '待同步'}`
-  ];
-  let extraPools = [];
+  const extraPools = [];
   if (grp.official_pools_json) {
-    try { extraPools = JSON.parse(grp.official_pools_json); } catch {}
+    try {
+      const parsed = JSON.parse(grp.official_pools_json);
+      if (Array.isArray(parsed)) extraPools.push(...parsed);
+    } catch {}
   }
-  for (const p of extraPools) {
-    if (p && p.pool_key && p.pool_key !== 'Gemini') {
-      lines.push(`• ${p.pool_key} 池：5h 剩 ${p.remaining_pct !== null ? p.remaining_pct + '%' : '-'} ｜ 周池剩 ${p.weekly_remaining_pct !== null ? p.weekly_remaining_pct + '%' : '-'}`);
+
+  const poolTokRows = db.prepare(`
+    SELECT member_id, model,
+      SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS tok_5h,
+      SUM(input_tokens + output_tokens + thinking_tokens) AS tok_7d
+    FROM usage_buckets
+    WHERE group_id = ? AND ts_bucket >= ?
+    GROUP BY member_id, model
+  `).all(since5h, groupId, since7d);
+
+  const memberPoolsMap = {};
+  const groupPoolsMap = { Gemini: { tokens_5h: 0, tokens_7d: 0 }, 'Claude & GPT': { tokens_5h: 0, tokens_7d: 0 } };
+  for (const r of poolTokRows) {
+    const pk = classifyModelPool(r.model);
+    if (!groupPoolsMap[pk]) groupPoolsMap[pk] = { tokens_5h: 0, tokens_7d: 0 };
+    groupPoolsMap[pk].tokens_5h += Number(r.tok_5h || 0);
+    groupPoolsMap[pk].tokens_7d += Number(r.tok_7d || 0);
+    if (!memberPoolsMap[r.member_id]) memberPoolsMap[r.member_id] = {};
+    if (!memberPoolsMap[r.member_id][pk]) memberPoolsMap[r.member_id][pk] = { tokens_5h: 0, tokens_7d: 0 };
+    memberPoolsMap[r.member_id][pk].tokens_5h += Number(r.tok_5h || 0);
+    memberPoolsMap[r.member_id][pk].tokens_7d += Number(r.tok_7d || 0);
+  }
+
+  const membersWithPools = members.map(m => ({
+    ...m,
+    pools: {
+      Gemini: memberPoolsMap[m.member_id]?.Gemini || { tokens_5h: 0, tokens_7d: 0 },
+      'Claude & GPT': memberPoolsMap[m.member_id]?.['Claude & GPT'] || { tokens_5h: 0, tokens_7d: 0 }
+    }
+  }));
+
+  const officialPoolsOut = extraPools.length ? extraPools : [
+    { pool_key: 'Gemini', remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, weekly_remaining_pct: remWk, weekly_reset_time: grp.official_weekly_reset_time || null }
+  ];
+
+  for (const p of officialPoolsOut) {
+    const r5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? Number(p.remaining_pct) : null;
+    const r7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? Number(p.weekly_remaining_pct) : null;
+    if (p.pool_key !== 'Gemini') {
+      if (r5 !== null && rules.min_group_5h_remaining_pct > 0 && r5 <= rules.min_group_5h_remaining_pct) {
+        reasons.push(`🟠 ${p.pool_key} 5h 池仅剩 ${r5}%（低于预警线 ${rules.min_group_5h_remaining_pct}%）`);
+      }
+      if (r7 !== null && rules.min_group_weekly_remaining_pct > 0 && r7 <= rules.min_group_weekly_remaining_pct) {
+        reasons.push(`🟠 ${p.pool_key} 周池仅剩 ${r7}%（低于预警线 ${rules.min_group_weekly_remaining_pct}%）`);
+      }
     }
   }
+
+  const lines = [
+    `STATUS: ${reasons.length > 0 ? 'ALERT' : 'OK'}`,
+    `🛰️ 家庭组 [${groupId}] 额度播报`,
+    ...officialPoolsOut.map(p => {
+      const gt = groupPoolsMap[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
+      const r5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? p.remaining_pct + '%' : '待同步';
+      const r7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? p.weekly_remaining_pct + '%' : '待同步';
+      return `• ${p.pool_key} 池：5h 剩 ${r5} ｜ 周池剩 ${r7}（已上报 5h ${gt.tokens_5h.toLocaleString()} tok）`;
+    }),
+    ...membersWithPools.map(m =>
+      `• 成员 ${m.display_name}：5h ${m.tokens_5h.toLocaleString()} tok (Gemini ${m.pools.Gemini.tokens_5h.toLocaleString()} / Claude ${m.pools['Claude & GPT'].tokens_5h.toLocaleString()}) ｜ 7d ${m.tokens_7d.toLocaleString()} tok`
+    )
+  ];
   if (reasons.length > 0) {
-    lines.push('• 超标/预警：', ...reasons.map(x => `  - ${x}`));
+    lines.push('🚨 超标/预警：', ...reasons.map(x => `  - ${x}`));
   } else {
-    lines.push('• 当前全员用量正常，未触发超标阈值。');
+    lines.push('✅ 当前全员用量正常，未触发超标阈值。');
   }
 
   return {
     group_id: groupId,
     checked_at: now,
+    status: reasons.length > 0 ? 'ALERT' : 'OK',
     should_notify: reasons.length > 0,
+    official_pools: officialPoolsOut,
     family_pools: {
       pool_5h: { remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, updated_at: grp.official_5h_updated_at || null, group_tokens_5h: total5h },
       pool_weekly: { remaining_pct: remWk, reset_time: grp.official_weekly_reset_time || null, updated_at: grp.official_weekly_updated_at || null, group_tokens_7d: total7d }
     },
     rules,
-    members,
+    members: membersWithPools,
     exceeded,
     reasons,
     notify_message: lines.join('\n')
@@ -755,6 +812,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/muse/status') {
       const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
       return sendJson(res, 200, buildMuseEvaluation(groupId));
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/muse/brief') {
+      const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
+      const ev = buildMuseEvaluation(groupId);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(ev.notify_message + '\n');
     }
 
     if (req.method === 'POST' && url.pathname === '/admin/rules') {

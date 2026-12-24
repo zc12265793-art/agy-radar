@@ -344,8 +344,10 @@ function renderAuditDrawer(data) {
     document.getElementById('rWebhook').value = data.rules.webhook_url || '';
   }
   const gid = encodeURIComponent(grpInput.value.trim() || 'my-family');
+  const k = encodeURIComponent(keyInput.value.trim());
   document.getElementById('museApiHint').innerHTML =
-    `Muse 轮询接口：<code>${esc(location.origin)}/api/muse/status?group_id=${gid}&amp;key=${esc(keyInput.value.trim())}</code>`;
+    `Muse 纯文本监控口子（直接读）：<code>${esc(location.origin)}/api/muse/brief?group_id=${gid}&amp;key=${k}</code>` +
+    `Muse JSON 接口：<code>${esc(location.origin)}/api/muse/status?group_id=${gid}&amp;key=${k}</code>`;
   const hist = (data.reconciliation && data.reconciliation.history) || [];
   document.getElementById('quotaHistory').innerHTML = hist.length
     ? hist.map(h => `<div class="manage-row"><span>[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>${h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% / 全员+${fmtK(h.delta_tokens)} tokens` : ''}</span><span>${STATUS_MAP[h.conservation_status] || h.conservation_status} · ${new Date(h.checked_at * 1000).toLocaleString()}</span></div>`).join('')
@@ -404,3 +406,10 @@ async function resolveAllAlerts() {
 }
 
 if (keyInput.value) loadDashboard();
+// 网页看板每 5 分钟自动静默刷新一次
+setInterval(() => {
+  if (keyInput.value.trim() && !document.hidden) loadDashboard();
+}, 5 * 60 * 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && keyInput.value.trim()) loadDashboard();
+});
