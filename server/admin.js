@@ -392,11 +392,13 @@ async function addMember() {
   const d = await res.json();
   if (!res.ok) return alert(d.error);
   const origin = location.origin;
-  const unixCmd = `mkdir -p ~/.config/agy-radar && curl -fsSL ${origin}/install/radar-agent.mjs -o ~/.config/agy-radar/radar-agent.mjs && node ~/.config/agy-radar/radar-agent.mjs join --server ${origin} --token ${d.member_token} --email "${email_or_hash}" && node ~/.config/agy-radar/radar-agent.mjs install-service`;
-  const winCmd = `$d="$HOME\\.config\\agy-radar"; mkdir -Force $d | Out-Null; irm "${origin}/install/radar-agent.mjs" -OutFile "$d\\radar-agent.mjs"; node "$d\\radar-agent.mjs" join --server "${origin}" --token "${d.member_token}" --email "${email_or_hash}"; node "$d\\radar-agent.mjs" install-service`;
+  const repo = 'https://github.com/zc12265793-art/agy-family-monitor.git';
+  const winCmd = `$p="$HOME\\.gemini\\config\\plugins\\agy-family-monitor"; if(Test-Path $p){git -C $p pull}else{git clone ${repo} $p}; $c="$HOME\\.config\\agy-family-monitor"; mkdir -Force $c | Out-Null; $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("${email_or_hash}"))).Replace("-","").ToLower(); @{enabled=$true;server_url="${origin}";member_token="${d.member_token}";bound_account_hash=$h} | ConvertTo-Json | Set-Content -Encoding UTF8 "$c\\config.json"; Write-Host "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
+  const unixCmd = `p="$HOME/.gemini/config/plugins/agy-family-monitor"; [ -d "$p" ] && git -C "$p" pull || git clone ${repo} "$p"; mkdir -p "$HOME/.config/agy-family-monitor"; h=$(printf '%s' "${email_or_hash}" | shasum -a 256 | awk '{print $1}'); printf '{"enabled":true,"server_url":"%s","member_token":"%s","bound_account_hash":"%s"}\n' "${origin}" "${d.member_token}" "$h" > "$HOME/.config/agy-family-monitor/config.json" && echo "✅ 插件已安装并自动绑定！请在反重力 Plugins 中开启 Family Usage Monitor"`;
   document.getElementById('inviteOut').innerHTML =
-    `<div class="muted">macOS / Linux 一键指令：</div><code>${esc(unixCmd)}</code>` +
-    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键指令：</div><code>${esc(winCmd)}</code>`;
+    `<div class="muted" style="margin-top:6px;">专属成员 Token（也可手动填进插件右下角「🛰️ 家庭组同步」）：</div><code>${esc(d.member_token)}</code>` +
+    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键安装新版插件并自动绑定：</div><code>${esc(winCmd)}</code>` +
+    `<div class="muted" style="margin-top:8px;">macOS / Linux 一键安装新版插件并自动绑定：</div><code>${esc(unixCmd)}</code>`;
   loadDashboard();
 }
 
