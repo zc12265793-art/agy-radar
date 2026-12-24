@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
-const CLIENT_VERSION = '0.3.0';
+const CLIENT_VERSION = '0.4.0';
 const CONFIG_DIR = process.env.AGY_CONFIG_DIR || path.join(os.homedir(), '.config', 'agy-radar');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
 const STATE_PATH = path.join(CONFIG_DIR, 'ledger-state.json');
@@ -297,32 +297,35 @@ function findTelemetryFiles() {
 function inferTierFromModel(model) {
   if (!model) return null;
   const norm = String(model).toLowerCase().trim();
-  const m = norm.match(/(?:^|[-_:(])(xhigh|high|heavy|max|deep|ultra|medium|med|standard|normal|low|light|minimal|none|off|disabled)\)?$/);
+  const m = norm.match(/(?:^|[-_:(\s])(xhigh|x-high|extra[_-]?high|max|ultra|high|heavy|deep|medium|med|standard|normal|low|light|minimal|none|off|disabled)\)?$/);
   if (!m) return null;
   const tag = m[1];
   if (['none', 'off', 'disabled'].includes(tag)) return { tier: 'none', source: 'explicit' };
-  if (['low', 'light', 'minimal'].includes(tag)) return { tier: 'light', source: 'explicit' };
+  if (['low', 'light', 'minimal'].includes(tag)) return { tier: 'low', source: 'explicit' };
   if (['medium', 'med', 'standard', 'normal'].includes(tag)) return { tier: 'medium', source: 'explicit' };
-  if (['xhigh', 'high', 'heavy', 'max', 'deep', 'ultra'].includes(tag)) return { tier: 'heavy', source: 'explicit' };
+  if (['high', 'heavy', 'deep'].includes(tag)) return { tier: 'high', source: 'explicit' };
+  if (['xhigh', 'x-high', 'extra_high', 'extra-high', 'max', 'ultra'].includes(tag)) return { tier: 'xhigh', source: 'explicit' };
   return null;
 }
 
 function resolveThinkingTier(explicitLevel, thinkingTokens, model = '') {
   if (explicitLevel !== null && explicitLevel !== undefined && explicitLevel !== '') {
-    const norm = String(explicitLevel).toLowerCase();
+    const norm = String(explicitLevel).toLowerCase().trim();
     if (['none', 'off', '0', 'disabled'].includes(norm)) return { tier: 'none', source: 'explicit' };
-    if (['low', 'light', 'minimal', '1'].includes(norm)) return { tier: 'light', source: 'explicit' };
+    if (['low', 'light', 'minimal', '1'].includes(norm)) return { tier: 'low', source: 'explicit' };
     if (['medium', 'med', 'standard', 'normal', '2'].includes(norm)) return { tier: 'medium', source: 'explicit' };
-    if (['xhigh', 'high', 'heavy', 'max', 'deep', 'ultra', '3'].includes(norm)) return { tier: 'heavy', source: 'explicit' };
+    if (['high', 'heavy', 'deep', '3'].includes(norm)) return { tier: 'high', source: 'explicit' };
+    if (['xhigh', 'x-high', 'extra_high', 'extra-high', 'max', 'ultra', '4'].includes(norm)) return { tier: 'xhigh', source: 'explicit' };
   }
   const fromModel = inferTierFromModel(model);
   if (fromModel) return fromModel;
 
   const t = Number(thinkingTokens || 0);
   if (t <= 0) return { tier: 'none', source: 'estimated' };
-  if (t <= 2048) return { tier: 'light', source: 'estimated' };
-  if (t <= 12288) return { tier: 'medium', source: 'estimated' };
-  return { tier: 'heavy', source: 'estimated' };
+  if (t <= 2048) return { tier: 'low', source: 'estimated' };
+  if (t <= 8192) return { tier: 'medium', source: 'estimated' };
+  if (t <= 24576) return { tier: 'high', source: 'estimated' };
+  return { tier: 'xhigh', source: 'estimated' };
 }
 
 function parseTimestampSec(rawTs) {

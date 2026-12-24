@@ -3,319 +3,144 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar 组长私密监控台</title>
-  <style>
-    :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --red:#ef4444; --amber:#f59e0b; --green:#22c55e; --blue:#3b82f6; --purple:#a855f7; }
-    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); padding:24px; }
-    .wrap { max-width:1180px; margin:0 auto; }
-    h1 { font-size:22px; margin:0 0 16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
-    .card { background:var(--card); border-radius:12px; padding:18px; margin-bottom:18px; border:1px solid #334155; }
-    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-    input, select, button { padding:9px 12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:var(--text); font-size:14px; }
-    button { background:var(--blue); border:none; cursor:pointer; font-weight:600; }
-    button.secondary { background:#475569; padding:6px 10px; font-size:12px; }
-    button:hover { opacity:0.9; }
-    table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13.5px; }
-    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid #334155; }
-    th { color:var(--muted); font-weight:500; }
-    .badge { padding:3px 8px; border-radius:99px; font-size:12px; font-weight:600; display:inline-block; }
-    .ok { background:rgba(34,197,94,.18); color:var(--green); }
-    .standby { background:rgba(245,158,11,.18); color:var(--amber); }
-    .dead { background:rgba(239,68,68,.2); color:var(--red); }
-    .alert-item { padding:10px 12px; border-radius:8px; background:rgba(239,68,68,.15); border-left:4px solid var(--red); margin-bottom:8px; font-size:13px; display:flex; justify-content:space-between; align-items:center; gap:10px; }
-    .tier-bar { display:flex; height:8px; width:110px; background:#334155; border-radius:4px; overflow:hidden; }
-    .t-light { background:var(--green); }
-    .t-med { background:var(--amber); }
-    .t-heavy { background:var(--purple); }
-    .pct-bar { height:6px; width:72px; background:#334155; border-radius:4px; overflow:hidden; margin-top:4px; }
-    .pct-fill-5h { height:100%; background:#38bdf8; }
-    .pct-fill-7d { height:100%; background:#a855f7; }
-    .stat-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:18px; }
-    .stat-box { background:var(--card); border:1px solid #334155; border-radius:10px; padding:14px 16px; }
-    .stat-title { font-size:12px; color:var(--muted); margin-bottom:6px; }
-    .stat-val { font-size:20px; font-weight:700; color:#f8fafc; }
-    .stat-sub { font-size:12px; color:var(--muted); margin-top:4px; }
-    code { background:#020617; padding:10px 12px; border-radius:6px; display:block; margin-top:8px; word-break:break-all; color:#38bdf8; font-size:12.5px; }
-    .label-sm { font-size:12px; color:var(--muted); margin-top:10px; }
-  </style>
+  <title>agy-radar v0.4 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css" />
 </head>
 <body>
   <div class="wrap">
-    <h1>
-      <span>🛰️ agy-radar v0.3 家庭组私密看板</span>
-      <div class="row">
-        <input type="text" id="groupId" value="my-family" placeholder="家庭组 ID" style="width:130px;" />
-        <input type="password" id="adminKey" placeholder="输入 ADMIN_KEY（仅当前会话保存）" />
-        <select id="hours">
-          <option value="5">过去 5 小时（短池）</option>
-          <option value="24">过去 24 小时</option>
-          <option value="168" selected>过去 7 天（周池）</option>
-          <option value="720">过去 30 天</option>
-        </select>
-        <button onclick="loadDashboard()">刷新数据</button>
+    <!-- 顶栏：极简标题 + 登录 + 两个收纳抽屉按钮 -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">🛰️</span>
+        <div>
+          <h1>agy-radar <small>v0.4</small></h1>
+          <div class="sub">家庭组额度与思考强度雷达</div>
+        </div>
       </div>
-    </h1>
+      <div class="controls">
+        <input type="text" id="groupId" value="my-family" placeholder="家庭组 ID" class="w-sm" />
+        <input type="password" id="adminKey" placeholder="输入 ADMIN_KEY" class="w-md" />
+        <button class="btn primary" onclick="loadDashboard()">刷新</button>
+        <button class="btn ghost" onclick="toggleDrawer('manageDrawer')">➕ 成员管理</button>
+        <button class="btn ghost" id="alertBtn" onclick="toggleDrawer('auditDrawer')">⚖️ 对账与告警</button>
+      </div>
+    </header>
 
-    <div class="stat-grid" id="poolSummaryBox" style="display:none;">
-      <div class="stat-box">
-        <div class="stat-title">⚡ 5h 短池全组总消耗</div>
-        <div class="stat-val" id="sum5hUnits">-</div>
-        <div class="stat-sub" id="sum5hTokens">-</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-title">📅 周池 (7d) 全组总消耗</div>
-        <div class="stat-val" id="sum7dUnits">-</div>
-        <div class="stat-sub" id="sum7dTokens">-</div>
-      </div>
-      <div class="stat-box">
-        <div class="stat-title">⚖️ 官方掉电守恒对账（最新）</div>
-        <div class="stat-val" id="reconStatus">-</div>
-        <div class="stat-sub" id="reconSub">尚未录入官方剩余 %</div>
-      </div>
-    </div>
+    <!-- 1. 家庭组双池总剩余大卡片 -->
+    <section class="section">
+      <div class="pool-grid">
+        <div class="pool-card" id="pool5hCard">
+          <div class="pool-head">
+            <span class="pool-title">⚡ 家庭组 5h 额度池剩余</span>
+            <button class="btn xs" onclick="openCalibrate('5h')">校准剩余 %</button>
+          </div>
+          <div class="pool-big" id="p5Rem">--%</div>
+          <div class="bar lg"><div class="fill c-5h" id="p5Bar" style="width:0%"></div></div>
+          <div class="pool-meta" id="p5Meta">点击右上角录入官方剩余 %</div>
+        </div>
 
-    <div class="card" id="alertsBox" style="display:none;">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-        <h3 style="margin:0;color:#f87171;">🚨 异常与偷跑告警</h3>
-        <button class="secondary" onclick="resolveAllAlerts()">全部标为已读</button>
+        <div class="pool-card" id="pool7dCard">
+          <div class="pool-head">
+            <span class="pool-title">📅 家庭组周额度池剩余</span>
+            <button class="btn xs" onclick="openCalibrate('weekly')">校准剩余 %</button>
+          </div>
+          <div class="pool-big" id="p7Rem">--%</div>
+          <div class="bar lg"><div class="fill c-7d" id="p7Bar" style="width:0%"></div></div>
+          <div class="pool-meta" id="p7Meta">点击右上角录入官方剩余 %</div>
+        </div>
       </div>
-      <div id="alertsList"></div>
-    </div>
+    </section>
 
-    <div class="card">
-      <h3 style="margin:0 0 8px;">🏆 成员等效额度积分与思考强度排行</h3>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-        按模型倍率与思考/缓存权重折算排序 · 图例：
-        <span style="color:var(--green)">■ 轻度思考</span> &nbsp;
-        <span style="color:var(--amber)">■ 中度思考</span> &nbsp;
-        <span style="color:var(--purple)">■ 重度思考</span>
+    <!-- 2. 成员卡片网格（一眼看清每人 5h / 周额度已用，点击下钻） -->
+    <section class="section">
+      <div class="sec-head">
+        <h2>👥 家庭组成员用量 <small>点击任意成员卡片查看月度趋势、单日占比与模型 4 档明细</small></h2>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>排名</th><th>成员</th><th>守护与风控状态</th><th>5h 池占比</th><th>周池 (7d) 占比</th><th>当前窗积分</th><th>原始 Tokens (思考 / 缓存)</th><th>轻/中/重度</th><th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="leaderBody"><tr><td colspan="9" style="color:var(--muted)">请输入 ADMIN_KEY 后点击刷新</td></tr></tbody>
-      </table>
-    </div>
+      <div class="member-grid" id="memberGrid">
+        <div class="empty">请输入 ADMIN_KEY 后点击刷新</div>
+      </div>
+    </section>
 
-    <div class="card">
-      <h3 style="margin:0 0 8px;">📊 模型 × 思考档位明细拆解</h3>
-      <table>
-        <thead>
-          <tr><th>成员</th><th>模型名称</th><th>思考档位</th><th>请求数</th><th>等效积分</th><th>输入 Tokens</th><th>输出 Tokens</th><th>思考 Tokens</th><th>缓存命中</th></tr>
-        </thead>
-        <tbody id="detailBody"></tbody>
-      </table>
-    </div>
+    <!-- 3. 选中成员的三级下钻面板 -->
+    <section class="section detail-panel" id="detailPanel" style="display:none;">
+      <div class="detail-head">
+        <h2>🔍 <span id="dMemberName">-</span> · 用量下钻详情</h2>
+        <div class="controls">
+          <input type="month" id="monthPicker" onchange="onMonthChange()" />
+          <button class="btn xs ghost" onclick="closeDetail()">收起</button>
+        </div>
+      </div>
 
-    <div class="row" style="align-items:stretch;">
-      <div class="card" style="flex:1;">
-        <h3 style="margin:0 0 10px;">➕ 签发新成员（免克隆一键安装指令）</h3>
-        <div class="row">
-          <input id="mName" placeholder="成员备注名（如：表弟）" />
+      <!-- 3.1 当月 Token 消耗总情况 + 每日可点击柱状图 -->
+      <div class="subcard">
+        <div class="subcard-head">
+          <h3>📆 当月消耗总情况（<span id="dMonthLabel">-</span>）</h3>
+          <div class="pill-row" id="monthSummaryPills"></div>
+        </div>
+        <div class="day-chart" id="dayChart"></div>
+        <div class="hint">点击上方任意一天柱子，查看当天 5h/周占比及模型 × 4 档思考明细</div>
+      </div>
+
+      <!-- 3.2 选中某天的 5h + 周额度使用占比 -->
+      <div class="subcard">
+        <div class="subcard-head">
+          <h3>📊 选中日期占比（<span id="dDateLabel">-</span>）</h3>
+          <span class="muted" id="dDayTotal">-</span>
+        </div>
+        <div class="daily-ratio-grid" id="dailyRatioGrid"></div>
+        <div class="slices-row" id="slices5hRow"></div>
+      </div>
+
+      <!-- 3.3 当天模型 × 4 档思考强度（Low / Medium / High / XHigh） -->
+      <div class="subcard">
+        <div class="subcard-head">
+          <h3>🧠 模型 × 4 档思考强度 Token 消耗</h3>
+          <div class="legend">
+            <span class="lg-dot t-low">Low</span>
+            <span class="lg-dot t-med">Medium</span>
+            <span class="lg-dot t-high">High</span>
+            <span class="lg-dot t-xhigh">XHigh</span>
+            <span class="lg-dot t-none">无思考</span>
+          </div>
+        </div>
+        <div id="modelsList"></div>
+      </div>
+    </section>
+
+    <!-- 收纳抽屉 A：成员管理与签发 -->
+    <div class="drawer" id="manageDrawer" style="display:none;">
+      <div class="drawer-box">
+        <div class="drawer-head">
+          <h3>➕ 成员管理与一键签发</h3>
+          <button class="btn xs ghost" onclick="toggleDrawer('manageDrawer')">关闭</button>
+        </div>
+        <div class="controls" style="margin-bottom:12px;">
+          <input id="mName" placeholder="备注名（如：表弟）" />
           <input id="mEmail" placeholder="固定 Google 邮箱" style="flex:1;" />
-          <button onclick="addMember()">生成绑定指令</button>
+          <button class="btn primary" onclick="addMember()">生成安装指令</button>
         </div>
         <div id="inviteOut"></div>
+        <div id="memberManageList" class="manage-list"></div>
       </div>
+    </div>
 
-      <div class="card" style="width:420px;">
-        <h3 style="margin:0 0 10px;">⚖️ 全员相加 vs 官方掉电守恒对账</h3>
-        <div class="row">
-          <select id="poolType" style="width:110px;">
-            <option value="weekly">周池 (7d)</option>
-            <option value="5h">5h 短池</option>
-          </select>
-          <input id="pctInput" type="number" step="0.1" min="0" max="100" placeholder="官方剩余 % (如 72)" style="flex:1;" />
-          <button onclick="reportQuota()">核对</button>
+    <!-- 收纳抽屉 B：守恒对账流水与风控告警 -->
+    <div class="drawer" id="auditDrawer" style="display:none;">
+      <div class="drawer-box">
+        <div class="drawer-head">
+          <h3>⚖️ 全员守恒对账 & 异常风控告警</h3>
+          <div class="controls">
+            <button class="btn xs ghost" onclick="resolveAllAlerts()">告警全部已读</button>
+            <button class="btn xs ghost" onclick="toggleDrawer('auditDrawer')">关闭</button>
+          </div>
         </div>
-        <p id="quotaMeta" style="font-size:12px;color:var(--muted);margin:8px 0 0;">对比两次核对间的全员相加新增积分与官方掉电 %，自动计算守恒率并捕获幽灵掉电。</p>
-        <div id="quotaHistory" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
+        <div id="alertsList"></div>
+        <h4 style="margin:14px 0 8px;font-size:13px;color:var(--muted);">最近 10 次官方掉电守恒对账记录</h4>
+        <div id="quotaHistory"></div>
       </div>
     </div>
   </div>
 
-  <script>
-    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[c]));
-
-    const keyInput = document.getElementById('adminKey');
-    const grpInput = document.getElementById('groupId');
-    keyInput.value = sessionStorage.getItem('radar_admin_key') || '';
-    grpInput.value = sessionStorage.getItem('radar_group_id') || 'my-family';
-
-    const fmt = (n) => Number(n || 0).toLocaleString();
-    function headers() {
-      sessionStorage.setItem('radar_admin_key', keyInput.value.trim());
-      sessionStorage.setItem('radar_group_id', grpInput.value.trim() || 'my-family');
-      return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + keyInput.value.trim() };
-    }
-
-    async function loadDashboard() {
-      const hours = document.getElementById('hours').value;
-      const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
-      const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=${hours}`, { headers: headers() });
-      if (!res.ok) return alert('鉴权失败或服务异常: ' + res.status);
-      const data = await res.json();
-
-      if (data.pool_summary) {
-        document.getElementById('poolSummaryBox').style.display = 'grid';
-        document.getElementById('sum5hUnits').textContent = fmt(data.pool_summary.total_units_5h) + ' 积分';
-        document.getElementById('sum5hTokens').textContent = fmt(data.pool_summary.total_tokens_5h) + ' Tokens';
-        document.getElementById('sum7dUnits').textContent = fmt(data.pool_summary.total_units_7d) + ' 积分';
-        document.getElementById('sum7dTokens').textContent = fmt(data.pool_summary.total_tokens_7d) + ' Tokens';
-      }
-
-      const statusLabelMap = {
-        baseline: '已建基线',
-        normal: '✅ 守恒正常',
-        reset: '🔄 额度已重置',
-        underreported: '⚠️ 上报偏低',
-        ghost_drain: '🚨 幽灵掉电'
-      };
-      const latestRec = data.reconciliation && (data.reconciliation.latest_weekly || data.reconciliation.latest_5h);
-      if (latestRec) {
-        document.getElementById('reconStatus').textContent =
-          `${statusLabelMap[latestRec.conservation_status] || latestRec.conservation_status}` +
-          (latestRec.conservation_pct !== null ? ` (${latestRec.conservation_pct}%)` : '');
-        document.getElementById('reconSub').textContent =
-          `[${latestRec.pool_type === '5h' ? '5h池' : '周池'}] 剩余 ${latestRec.remaining_pct}%` +
-          (latestRec.delta_drop_pct !== null ? ` · 掉电 ${latestRec.delta_drop_pct}% / 全员+${fmt(latestRec.delta_units)}积分` : '');
-        document.getElementById('quotaMeta').textContent =
-          `上次核对：${new Date(latestRec.checked_at * 1000).toLocaleString()} · 剩余 ${latestRec.remaining_pct}%`;
-      }
-      if (data.reconciliation && data.reconciliation.history && data.reconciliation.history.length > 0) {
-        document.getElementById('quotaHistory').innerHTML = data.reconciliation.history.slice(0, 5).map(h =>
-          `<div style="padding:4px 0;border-top:1px solid #334155;">` +
-          `[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>` +
-          (h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% · 全员+${fmt(h.delta_units)}分` : '') +
-          ` · ${esc(statusLabelMap[h.conservation_status] || h.conservation_status)}` +
-          `</div>`
-        ).join('');
-      }
-
-      const alertsBox = document.getElementById('alertsBox');
-      const alertsList = document.getElementById('alertsList');
-      if (data.alerts.length > 0) {
-        alertsBox.style.display = 'block';
-        alertsList.innerHTML = data.alerts.map(a =>
-          `<div class="alert-item">
-            <div><strong>[${esc(a.alert_type)}]</strong> ${esc(a.message)}</div>
-            <span style="color:#94a3b8;white-space:nowrap">${esc(new Date(a.created_at * 1000).toLocaleString())}</span>
-          </div>`
-        ).join('');
-      } else {
-        alertsBox.style.display = 'none';
-      }
-
-      const now = Math.floor(Date.now() / 1000);
-      document.getElementById('leaderBody').innerHTML = data.leaderboard.map((m, idx) => {
-        const ago = m.last_heartbeat_at ? Math.round((now - m.last_heartbeat_at) / 60) : null;
-        const alive = ago !== null && ago <= 65;
-        let statusHtml;
-        if (!m.active) {
-          statusHtml = `<span class="badge dead">已停用</span>`;
-        } else if (!alive) {
-          statusHtml = `<span class="badge dead">${ago === null ? '从未连接' : '失联 ' + ago + 'm'}</span>`;
-        } else if (m.last_account_mode === 'personal_standby') {
-          statusHtml = `<span class="badge standby">个人号免计中 (${ago}m 前)</span>`;
-        } else if (m.last_account_mode === 'undetected') {
-          statusHtml = `<span class="badge standby">未识别账号 (${ago}m 前)</span>`;
-        } else {
-          statusHtml = `<span class="badge ok">家庭号在线 (${ago}m · v${esc(m.last_client_version)})</span>`;
-        }
-
-        const riskTags = [];
-        if (Number(m.active_devices_24h || 0) >= 2) {
-          riskTags.push(`<span class="badge dead" style="margin-top:4px;">📱 ${m.active_devices_24h}台设备共号</span>`);
-        }
-        if (Number(m.shared_host_peers || 0) >= 1) {
-          riskTags.push(`<span class="badge dead" style="margin-top:4px;">💻 同机双成员</span>`);
-        }
-        if (Number(m.last_seen_account_count || 1) >= 2) {
-          riskTags.push(`<span class="badge standby" style="margin-top:4px;">🔀 单机${m.last_seen_account_count}号/切${m.last_account_switches_24h || 0}次</span>`);
-        }
-
-        const s5 = Number(m.share_5h_pct || 0);
-        const s7 = Number(m.share_7d_pct || 0);
-        const lReq = Number(m.light_reqs || 0);
-        const mReq = Number(m.medium_reqs || 0);
-        const hReq = Number(m.heavy_reqs || 0);
-
-        return `<tr>
-          <td>#${idx + 1}</td>
-          <td><strong>${esc(m.display_name)}</strong></td>
-          <td>${statusHtml}${riskTags.length ? '<br>' + riskTags.join(' ') : ''}</td>
-          <td><strong>${s5}%</strong> <span style="color:var(--muted);font-size:11px;">(${fmt(m.units_5h)})</span><div class="pct-bar"><div class="pct-fill-5h" style="width:${Math.min(100, s5)}%"></div></div></td>
-          <td><strong>${s7}%</strong> <span style="color:var(--muted);font-size:11px;">(${fmt(m.units_7d)})</span><div class="pct-bar"><div class="pct-fill-7d" style="width:${Math.min(100, s7)}%"></div></div></td>
-          <td><strong style="color:#38bdf8">${fmt(m.weighted_units)}</strong></td>
-          <td>${fmt(m.total_tokens)} <span style="color:var(--muted);font-size:12px;">(${fmt(m.thinking_tokens)} / 缓存 ${fmt(m.cache_read_tokens)})</span></td>
-          <td>轻 ${lReq} / 中 ${mReq} / 重 <strong style="color:#c084fc">${hReq}</strong></td>
-          <td><button class="secondary" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button></td>
-        </tr>`;
-      }).join('') || '<tr><td colspan="9">暂无成员，请在下方添加</td></tr>';
-
-      document.getElementById('detailBody').innerHTML = data.breakdown.map(b => `<tr>
-        <td>${esc(b.display_name)}</td>
-        <td>${esc(b.model)}</td>
-        <td>${esc(b.thinking_tier)}</td>
-        <td>${fmt(b.requests)}</td>
-        <td><strong>${fmt(b.weighted_units)}</strong></td>
-        <td>${fmt(b.input_tokens)}</td>
-        <td>${fmt(b.output_tokens)}</td>
-        <td>${fmt(b.thinking_tokens)}</td>
-        <td>${fmt(b.cache_read_tokens)}</td>
-      </tr>`).join('');
-    }
-
-    async function toggleMember(member_id) {
-      const res = await fetch('/admin/members/toggle', {
-        method: 'POST', headers: headers(), body: JSON.stringify({ member_id })
-      });
-      if (res.ok) loadDashboard();
-    }
-
-    async function addMember() {
-      const display_name = document.getElementById('mName').value.trim();
-      const email_or_hash = document.getElementById('mEmail').value.trim().toLowerCase();
-      const group_id = grpInput.value.trim() || 'my-family';
-      const res = await fetch('/admin/members', {
-        method: 'POST', headers: headers(),
-        body: JSON.stringify({ group_id, display_name, email_or_hash })
-      });
-      const d = await res.json();
-      if (!res.ok) return alert(d.error);
-      const origin = location.origin;
-      const unixCmd = `mkdir -p ~/.config/agy-radar && curl -fsSL ${origin}/install/radar-agent.mjs -o ~/.config/agy-radar/radar-agent.mjs && node ~/.config/agy-radar/radar-agent.mjs join --server ${origin} --token ${d.member_token} --email "${email_or_hash}" && node ~/.config/agy-radar/radar-agent.mjs install-service`;
-      const winCmd = `$d="$HOME\\.config\\agy-radar"; mkdir -Force $d | Out-Null; irm "${origin}/install/radar-agent.mjs" -OutFile "$d\\radar-agent.mjs"; node "$d\\radar-agent.mjs" join --server "${origin}" --token "${d.member_token}" --email "${email_or_hash}"; node "$d\\radar-agent.mjs" install-service`;
-      document.getElementById('inviteOut').innerHTML =
-        `<div class="label-sm">macOS / Linux 一键安装指令：</div><code>${esc(unixCmd)}</code>` +
-        `<div class="label-sm">Windows PowerShell 一键安装指令：</div><code>${esc(winCmd)}</code>`;
-      loadDashboard();
-    }
-
-    async function resolveAllAlerts() {
-      const group_id = grpInput.value.trim() || 'my-family';
-      await fetch('/admin/alerts/resolve', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id }) });
-      loadDashboard();
-    }
-
-    async function reportQuota() {
-      const remaining_pct = Number(document.getElementById('pctInput').value);
-      const pool_type = document.getElementById('poolType').value;
-      const group_id = grpInput.value.trim() || 'my-family';
-      const res = await fetch('/admin/official-quota', {
-        method: 'POST', headers: headers(),
-        body: JSON.stringify({ group_id, pool_type, remaining_pct })
-      });
-      const d = await res.json();
-      if (!res.ok) return alert(d.error);
-      alert(`对账完成 [${pool_type}]！状态：${d.conservation_status}，全员相加新增 ${fmt(d.delta_units_since_last_check)} 积分 (${fmt(d.delta_tokens_since_last_check)} Tokens)`);
-      loadDashboard();
-    }
-  </script>
+  <script src="/admin/admin.js"></script>
 </body>
 </html>

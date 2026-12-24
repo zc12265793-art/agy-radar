@@ -1,0 +1,317 @@
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+const fmt = (n) => Number(n || 0).toLocaleString();
+const fmtK = (n) => {
+  const v = Number(n || 0);
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return String(v);
+};
+
+const keyInput = document.getElementById('adminKey');
+const grpInput = document.getElementById('groupId');
+keyInput.value = sessionStorage.getItem('radar_admin_key') || '';
+grpInput.value = sessionStorage.getItem('radar_group_id') || 'my-family';
+
+let selectedMemberId = null;
+let selectedMonth = new Date().toISOString().slice(0, 7);
+let selectedDate = '';
+let lastDashData = null;
+
+function headers() {
+  sessionStorage.setItem('radar_admin_key', keyInput.value.trim());
+  sessionStorage.setItem('radar_group_id', grpInput.value.trim() || 'my-family');
+  return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + keyInput.value.trim() };
+}
+
+function toggleDrawer(id) {
+  const el = document.getElementById(id);
+  el.style.display = el.style.display === 'none' ? 'flex' : 'none';
+}
+
+function poolColorClass(pct) {
+  if (pct === null || pct === undefined) return 'c-5h';
+  if (pct >= 50) return 'c-ok';
+  if (pct >= 20) return 'c-warn';
+  return 'c-low';
+}
+
+const STATUS_MAP = {
+  baseline: '已建基线',
+  normal: '✅ 守恒正常',
+  reset: '🔄 池已重置',
+  underreported: '⚠️ 上报偏低',
+  ghost_drain: '🚨 幽灵掉电'
+};
+
+function renderPoolCard(prefix, pool, label) {
+  const remEl = document.getElementById(prefix + 'Rem');
+  const barEl = document.getElementById(prefix + 'Bar');
+  const metaEl = document.getElementById(prefix + 'Meta');
+  const tokens = prefix === 'p5' ? pool.group_tokens_5h : pool.group_tokens_7d;
+  const units = prefix === 'p5' ? pool.group_units_5h : pool.group_units_7d;
+
+  if (pool.remaining_pct === null) {
+    remEl.innerHTML = `未校准 <small>全组已耗 ${fmtK(tokens)} tok</small>`;
+    barEl.style.width = '0%';
+    metaEl.textContent = `全组本周期累计 ${fmt(units)} 积分 · 点击右上角「校准剩余 %」录入官方余量`;
+    return;
+  }
+
+  const showPct = pool.estimated_remaining_pct ?? pool.remaining_pct;
+  const isEst = pool.estimated_remaining_pct !== null && pool.estimated_remaining_pct !== pool.remaining_pct;
+  remEl.innerHTML = `${showPct}% <small>${isEst ? `估算(上次校准 ${pool.remaining_pct}%)` : '官方校准'}</small>`;
+  barEl.className = 'fill ' + poolColorClass(showPct);
+  barEl.style.width = Math.max(0, Math.min(100, showPct)) + '%';
+
+  const stText = pool.conservation_status ? ` · ${STATUS_MAP[pool.conservation_status] || pool.conservation_status}` : '';
+  const tsText = pool.checked_at ? new Date(pool.checked_at * 1000).toLocaleString() : '-';
+  metaEl.textContent = `${label}全组已耗 ${fmtK(tokens)} tokens (${fmt(units)} 积分)${stText} · 校准于 ${tsText}`;
+}
+
+async function loadDashboard() {
+  const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
+  const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=168`, { headers: headers() });
+  if (!res.ok) return alert('鉴权失败或服务异常: ' + res.status);
+  const data = await res.json();
+  lastDashData = data;
+
+  if (data.family_pools) {
+    renderPoolCard('p5', data.family_pools.pool_5h, '5h 池');
+    renderPoolCard('p7', data.family_pools.pool_weekly, '周池');
+  }
+
+  const alertBtn = document.getElementById('alertBtn');
+  alertBtn.textContent = data.alerts.length > 0 ? `🚨 告警 (${data.alerts.length}) & 对账` : '⚖️ 对账与告警';
+  renderAuditDrawer(data);
+  renderMemberGrid(data.leaderboard || []);
+  renderManageList(data.leaderboard || []);
+
+  if (selectedMemberId && (data.leaderboard || []).some(m => m.member_id === selectedMemberId)) {
+    loadMemberDetail(selectedMemberId, selectedMonth, selectedDate);
+  }
+}
+
+function renderMemberGrid(members) {
+  const grid = document.getElementById('memberGrid');
+  if (!members.length) {
+    grid.innerHTML = '<div class="empty">暂无家庭成员，点击右上角「➕ 成员管理」添加</div>';
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  grid.innerHTML = members.map(m => {
+    const ago = m.last_heartbeat_at ? Math.round((now - m.last_heartbeat_at) / 60) : null;
+    const alive = m.active && ago !== null && ago <= 65;
+    const dotCls = !m.active ? 'off' : !alive ? 'off' : m.last_account_mode === 'personal_standby' ? 'standby' : 'on';
+    const stTitle = !m.active ? '已停用' : !alive ? (ago === null ? '未连接' : `失联${ago}m`) : m.last_account_mode === 'personal_standby' ? '个人号待机' : `在线 ${ago}m前`;
+
+    const s5 = Number(m.share_5h_pct || 0);
+    const s7 = Number(m.share_7d_pct || 0);
+    const off5 = m.est_official_5h_used_pct !== null && m.est_official_5h_used_pct !== undefined ? ` · 约占总池 ${m.est_official_5h_used_pct}%` : '';
+    const off7 = m.est_official_7d_used_pct !== null && m.est_official_7d_used_pct !== undefined ? ` · 约占总池 ${m.est_official_7d_used_pct}%` : '';
+
+    const risks = [];
+    if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
+    if (Number(m.shared_host_peers || 0) >= 1) risks.push(`<span class="badge red">💻 同机双号</span>`);
+    if (Number(m.last_seen_account_count || 1) >= 2) risks.push(`<span class="badge amber">🔀 切号${m.last_account_switches_24h || 0}次</span>`);
+
+    return `<div class="m-card ${selectedMemberId === m.member_id ? 'selected' : ''}" onclick="selectMember('${esc(m.member_id)}')">
+      <div class="m-top">
+        <div class="m-name"><span class="dot ${dotCls}"></span>${esc(m.display_name)}</div>
+        <span class="muted">${esc(stTitle)}</span>
+      </div>
+      <div class="m-metric">
+        <div class="m-metric-row"><span>⚡ 5h 周期已用</span><strong>${s5}%</strong></div>
+        <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, s5)}%"></div></div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_5h)} tok · ${fmt(m.units_5h)} 分${off5}</div>
+      </div>
+      <div class="m-metric">
+        <div class="m-metric-row"><span>📅 周额度已用</span><strong>${s7}%</strong></div>
+        <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, s7)}%"></div></div>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_7d)} tok · ${fmt(m.units_7d)} 分${off7}</div>
+      </div>
+      ${risks.length ? `<div class="risk-row">${risks.join('')}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function selectMember(memberId) {
+  selectedMemberId = memberId;
+  selectedDate = '';
+  document.getElementById('monthPicker').value = selectedMonth;
+  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || []);
+  loadMemberDetail(memberId, selectedMonth, '');
+}
+
+function closeDetail() {
+  selectedMemberId = null;
+  document.getElementById('detailPanel').style.display = 'none';
+  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || []);
+}
+
+function onMonthChange() {
+  selectedMonth = document.getElementById('monthPicker').value || new Date().toISOString().slice(0, 7);
+  selectedDate = '';
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, '');
+}
+
+function selectDay(dateStr) {
+  selectedDate = dateStr;
+  if (selectedMemberId) loadMemberDetail(selectedMemberId, selectedMonth, dateStr);
+}
+
+async function loadMemberDetail(memberId, month, date) {
+  const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
+  const tzOffset = -new Date().getTimezoneOffset();
+  const qs = `group_id=${groupId}&member_id=${encodeURIComponent(memberId)}&month=${encodeURIComponent(month)}&date=${encodeURIComponent(date)}&tz_offset=${tzOffset}`;
+  const res = await fetch(`/admin/member-detail?${qs}`, { headers: headers() });
+  if (!res.ok) return alert('加载成员详情失败: ' + res.status);
+  const d = await res.json();
+
+  selectedMonth = d.monthly.month;
+  selectedDate = d.daily.date;
+  document.getElementById('monthPicker').value = selectedMonth;
+  document.getElementById('dMemberName').textContent = d.member.display_name;
+  document.getElementById('dMonthLabel').textContent = d.monthly.month;
+  document.getElementById('dDateLabel').textContent = d.daily.date + (d.daily.is_today ? ' (今日)' : '');
+  document.getElementById('detailPanel').style.display = 'block';
+
+  // 1. 当月总览 + 每日柱状图
+  const ms = d.monthly.summary;
+  document.getElementById('monthSummaryPills').innerHTML =
+    `<span class="pill">总 Token <strong>${fmtK(ms.total_tokens)}</strong></span>` +
+    `<span class="pill">输入 <strong>${fmtK(ms.input_tokens)}</strong></span>` +
+    `<span class="pill">输出 <strong>${fmtK(ms.output_tokens)}</strong></span>` +
+    `<span class="pill">思考 <strong>${fmtK(ms.thinking_tokens)}</strong></span>` +
+    `<span class="pill">缓存 <strong>${fmtK(ms.cache_read_tokens)}</strong></span>` +
+    `<span class="pill">活跃 <strong>${ms.active_days} 天</strong></span>`;
+
+  const maxDayTok = Math.max(1, ...d.monthly.days.map(x => x.total_tokens));
+  document.getElementById('dayChart').innerHTML = d.monthly.days.map(x => {
+    const hPct = x.total_tokens > 0 ? Math.max(10, Math.round(x.total_tokens / maxDayTok * 100)) : 4;
+    const cls = `${x.total_tokens > 0 ? 'has-data' : ''} ${x.date === selectedDate ? 'active' : ''}`;
+    return `<div class="day-col ${cls}" title="${x.date}: ${fmt(x.total_tokens)} tokens (${x.request_count} reqs)" onclick="selectDay('${x.date}')">
+      <div class="day-bar-wrap"><div class="day-bar" style="height:${hPct}%"></div></div>
+      <div class="day-num">${x.day}</div>
+    </div>`;
+  }).join('');
+
+  // 2. 当天 5h 占比 + 截至当天周池占比
+  const day = d.daily;
+  document.getElementById('dDayTotal').textContent = `当天消耗 ${fmt(day.member_tokens_day)} tokens（占全组当天 ${day.day_share_pct}%）`;
+  const main5h = day.live_5h || day.peak_5h;
+  const label5h = day.live_5h ? '⚡ 当前实时 5h 占比' : (day.peak_5h ? `⚡ 当天峰值 5h 占比 (${day.peak_5h.label})` : '⚡ 当天 5h 周期占比');
+  const pct5h = main5h ? main5h.share_pct : 0;
+  const sub5h = main5h ? `个人 ${fmtK(main5h.member_tokens)} / 全组 ${fmtK(main5h.group_tokens)} tok (${fmt(main5h.member_units)} 分)` : '当天暂无 5h 消耗记录';
+
+  const wk = day.weekly_7d;
+  document.getElementById('dailyRatioGrid').innerHTML = `
+    <div class="ratio-box">
+      <div class="r-label">${label5h}</div>
+      <div class="r-val" style="color:var(--blue)">${pct5h}%</div>
+      <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, pct5h)}%"></div></div>
+      <div class="r-sub">${sub5h}</div>
+    </div>
+    <div class="ratio-box">
+      <div class="r-label">📅 截至当日 7 天周池占比</div>
+      <div class="r-val" style="color:var(--purple)">${wk.share_pct}%</div>
+      <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, wk.share_pct)}%"></div></div>
+      <div class="r-sub">个人 ${fmtK(wk.member_tokens)} / 全组 ${fmtK(wk.group_tokens)} tok (${fmt(wk.member_units)} 分)</div>
+    </div>`;
+
+  document.getElementById('slices5hRow').innerHTML = (day.windows_5h || []).map(w =>
+    `<div class="slice-chip"><div>${esc(w.label)}</div><strong>${w.share_pct}%</strong><div class="muted">${fmtK(w.member_tokens)} tok</div></div>`
+  ).join('');
+
+  // 3. 模型 × 4 档思考强度明细
+  const TIER_LABEL = { xhigh: 'XHigh 超高', high: 'High 高', medium: 'Medium 中', low: 'Low 低', none: '无思考' };
+  const modelsEl = document.getElementById('modelsList');
+  if (!d.models_breakdown || !d.models_breakdown.length) {
+    modelsEl.innerHTML = '<div class="muted">当天暂无模型消耗记录</div>';
+  } else {
+    modelsEl.innerHTML = d.models_breakdown.map(m => {
+      const rows = m.tiers.filter(t => t.total_tokens > 0 || t.requests > 0).map(t => `<tr>
+        <td><span class="tier-pill tp-${t.tier}">${TIER_LABEL[t.tier] || t.tier}</span></td>
+        <td><strong>${fmt(t.total_tokens)}</strong></td>
+        <td>${fmt(t.input_tokens)}</td>
+        <td>${fmt(t.output_tokens)}</td>
+        <td>${fmt(t.thinking_tokens)}</td>
+        <td>${fmt(t.cache_read_tokens)}</td>
+        <td>${fmt(t.requests)}</td>
+      </tr>`).join('');
+      return `<div class="model-card">
+        <div class="model-head">
+          <span class="model-name">${esc(m.model)}</span>
+          <span class="muted">合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求 · ${fmt(m.weighted_units)} 积分</span>
+        </div>
+        <table class="tier-table">
+          <thead><tr><th>思考强度 (4档)</th><th>总 Tokens</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+    }).join('');
+  }
+}
+
+async function openCalibrate(poolType) {
+  const label = poolType === '5h' ? '5h 短池' : '周额度池';
+  const raw = prompt(`请输入当前官方【${label}】剩余百分比（0 ~ 100，如 72.5）：`);
+  if (raw === null || raw.trim() === '') return;
+  const remaining_pct = Number(raw);
+  if (!Number.isFinite(remaining_pct) || remaining_pct < 0 || remaining_pct > 100) return alert('请输入 0 到 100 的有效数字');
+  const group_id = grpInput.value.trim() || 'my-family';
+  const res = await fetch('/admin/official-quota', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ group_id, pool_type: poolType, remaining_pct })
+  });
+  const d = await res.json();
+  if (!res.ok) return alert(d.error || '校准失败');
+  alert(`校准成功 [${label}]！状态：${STATUS_MAP[d.conservation_status] || d.conservation_status}，全员相加新增 ${fmt(d.delta_units_since_last_check)} 积分`);
+  loadDashboard();
+}
+
+function renderAuditDrawer(data) {
+  const al = data.alerts || [];
+  document.getElementById('alertsList').innerHTML = al.length
+    ? al.map(a => `<div class="alert-item"><div><strong>[${esc(a.alert_type)}]</strong> ${esc(a.message)}</div><span class="muted">${new Date(a.created_at * 1000).toLocaleString()}</span></div>`).join('')
+    : '<div class="muted">当前无未读异常告警 ✅</div>';
+  const hist = (data.reconciliation && data.reconciliation.history) || [];
+  document.getElementById('quotaHistory').innerHTML = hist.length
+    ? hist.map(h => `<div class="manage-row"><span>[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>${h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% / 全员+${fmt(h.delta_units)}分` : ''}</span><span>${STATUS_MAP[h.conservation_status] || h.conservation_status} · ${new Date(h.checked_at * 1000).toLocaleString()}</span></div>`).join('')
+    : '<div class="muted">暂无对账记录</div>';
+}
+
+function renderManageList(members) {
+  document.getElementById('memberManageList').innerHTML = members.map(m =>
+    `<div class="manage-row"><span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用中' : '已停用'})</span></span><button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button></div>`
+  ).join('');
+}
+
+async function toggleMember(member_id) {
+  const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id }) });
+  if (res.ok) loadDashboard();
+}
+
+async function addMember() {
+  const display_name = document.getElementById('mName').value.trim();
+  const email_or_hash = document.getElementById('mEmail').value.trim().toLowerCase();
+  const group_id = grpInput.value.trim() || 'my-family';
+  const res = await fetch('/admin/members', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id, display_name, email_or_hash }) });
+  const d = await res.json();
+  if (!res.ok) return alert(d.error);
+  const origin = location.origin;
+  const unixCmd = `mkdir -p ~/.config/agy-radar && curl -fsSL ${origin}/install/radar-agent.mjs -o ~/.config/agy-radar/radar-agent.mjs && node ~/.config/agy-radar/radar-agent.mjs join --server ${origin} --token ${d.member_token} --email "${email_or_hash}" && node ~/.config/agy-radar/radar-agent.mjs install-service`;
+  const winCmd = `$d="$HOME\\.config\\agy-radar"; mkdir -Force $d | Out-Null; irm "${origin}/install/radar-agent.mjs" -OutFile "$d\\radar-agent.mjs"; node "$d\\radar-agent.mjs" join --server "${origin}" --token "${d.member_token}" --email "${email_or_hash}"; node "$d\\radar-agent.mjs" install-service`;
+  document.getElementById('inviteOut').innerHTML =
+    `<div class="muted">macOS / Linux 一键指令：</div><code>${esc(unixCmd)}</code>` +
+    `<div class="muted" style="margin-top:8px;">Windows PowerShell 一键指令：</div><code>${esc(winCmd)}</code>`;
+  loadDashboard();
+}
+
+async function resolveAllAlerts() {
+  const group_id = grpInput.value.trim() || 'my-family';
+  await fetch('/admin/alerts/resolve', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id }) });
+  loadDashboard();
+}
+
+if (keyInput.value) loadDashboard();

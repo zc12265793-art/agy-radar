@@ -114,8 +114,103 @@ for (const sql of [
 
 const sha256 = (str) => crypto.createHash('sha256').update(String(str)).digest('hex');
 const nowSec = () => Math.floor(Date.now() / 1000);
-const VALID_TIERS = new Set(['none', 'light', 'medium', 'heavy', 'unknown']);
+const VALID_TIERS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'light', 'heavy', 'unknown']);
 const SAFE_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,64}$/;
+
+function normalizeTier(raw) {
+  const t = String(raw || '').toLowerCase().trim();
+  if (t === 'light') return 'low';
+  if (t === 'heavy') return 'high';
+  if (['none', 'low', 'medium', 'high', 'xhigh'].includes(t)) return t;
+  return 'unknown';
+}
+
+function getPoolEstimate(groupId, poolType, latestCheck, currentCumUnits) {
+  if (!latestCheck) {
+    return {
+      remaining_pct: null,
+      estimated_remaining_pct: null,
+      used_pct: null,
+      checked_at: null,
+      conservation_status: null,
+      conservation_pct: null,
+      baseline_units_per_pct: null
+    };
+  }
+  const baselineRows = db.prepare(`
+    SELECT units_per_pct FROM quota_checks
+    WHERE group_id = ? AND pool_type = ? AND units_per_pct IS NOT NULL AND units_per_pct > 0
+      AND conservation_status IN ('normal', 'underreported')
+    ORDER BY checked_at DESC LIMIT 10
+  `).all(groupId, poolType);
+
+  let baseline = null;
+  if (baselineRows.length > 0) {
+    const sorted = baselineRows.map(r => Number(r.units_per_pct)).sort((a, b) => a - b);
+    baseline = Number(sorted[Math.floor(sorted.length / 2)].toFixed(3));
+  }
+
+  const deltaUnitsSinceCheck = Math.max(0, Number(currentCumUnits || 0) - Number(latestCheck.group_cum_units || 0));
+  let estRem = Number(latestCheck.remaining_pct);
+  if (baseline && baseline > 0 && deltaUnitsSinceCheck > 0) {
+    estRem = Math.max(0, Number((estRem - deltaUnitsSinceCheck / baseline).toFixed(1)));
+  }
+
+  return {
+    remaining_pct: Number(latestCheck.remaining_pct),
+    estimated_remaining_pct: estRem,
+    used_pct: Number((100 - estRem).toFixed(1)),
+    checked_at: latestCheck.checked_at,
+    conservation_status: latestCheck.conservation_status,
+    conservation_pct: latestCheck.conservation_pct,
+    baseline_units_per_pct: baseline
+  };
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function localDateStrFromSec(sec, tzOffsetMin) {
+  const d = new Date((sec + tzOffsetMin * 60) * 1000);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function parseMonthRange(monthStr, tzOffsetMin, nowS) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(monthStr || ''));
+  let y, mo;
+  if (m) {
+    y = Number(m[1]);
+    mo = Number(m[2]);
+  } else {
+    const d = new Date((nowS + tzOffsetMin * 60) * 1000);
+    y = d.getUTCFullYear();
+    mo = d.getUTCMonth() + 1;
+  }
+  if (mo < 1 || mo > 12) mo = 1;
+  const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const startSec = Math.floor(Date.UTC(y, mo - 1, 1, 0, 0, 0) / 1000) - tzOffsetMin * 60;
+  const endSec = Math.floor(Date.UTC(y, mo - 1, daysInMonth + 1, 0, 0, 0) / 1000) - tzOffsetMin * 60;
+  return { month: `${y}-${pad2(mo)}`, year: y, monthNum: mo, daysInMonth, startSec, endSec };
+}
+
+function parseDateRange(dateStr, tzOffsetMin, nowS) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
+  let y, mo, da;
+  if (m) {
+    y = Number(m[1]);
+    mo = Number(m[2]);
+    da = Number(m[3]);
+  } else {
+    const d = new Date((nowS + tzOffsetMin * 60) * 1000);
+    y = d.getUTCFullYear();
+    mo = d.getUTCMonth() + 1;
+    da = d.getUTCDate();
+  }
+  const startSec = Math.floor(Date.UTC(y, mo - 1, da, 0, 0, 0) / 1000) - tzOffsetMin * 60;
+  const endSec = startSec + 86400;
+  return { date: `${y}-${pad2(mo)}-${pad2(da)}`, startSec, endSec };
+}
 
 function sanitizeIdent(val, fallback = 'unknown') {
   const s = String(val || '').trim().slice(0, 64);
@@ -294,6 +389,17 @@ const server = http.createServer(async (req, res) => {
       return res.end(fs.readFileSync(htmlPath, 'utf8'));
     }
 
+    if (req.method === 'GET' && (url.pathname === '/admin/admin.css' || url.pathname === '/admin/admin.js')) {
+      const fname = path.basename(url.pathname);
+      const fpath = path.join(import.meta.dirname, fname);
+      if (!fs.existsSync(fpath)) return sendJson(res, 404, { error: 'ASSET_NOT_FOUND' });
+      res.writeHead(200, {
+        'Content-Type': fname.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(fs.readFileSync(fpath, 'utf8'));
+    }
+
     if (req.method === 'POST' && url.pathname === '/v1/ingest') {
       const auth = req.headers.authorization || '';
       const rawToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -403,7 +509,7 @@ const server = http.createServer(async (req, res) => {
           if (!Number.isFinite(rawTs) || rawTs <= 0 || rawTs > ts + 600) continue;
           const alignedBucket = Math.floor(rawTs / 300) * 300;
 
-          const tier = VALID_TIERS.has(b.thinking_tier) ? b.thinking_tier : 'unknown';
+          const tier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
           const model = sanitizeIdent(b.model, 'unknown');
           const devHash = sanitizeIdent(b.device_hash || topDeviceHash, 'default').slice(0, 32);
           const inTok = safeNonNegInt(b.input_tokens);
@@ -656,9 +762,11 @@ const server = http.createServer(async (req, res) => {
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.thinking_tokens ELSE 0 END), 0) AS thinking_tokens,
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.cache_read_tokens ELSE 0 END), 0) AS cache_read_tokens,
           ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS weighted_units,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'heavy' THEN u.request_count ELSE 0 END), 0) AS heavy_reqs,
+          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'xhigh' THEN u.request_count ELSE 0 END), 0) AS xhigh_reqs,
+          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('high', 'heavy') THEN u.request_count ELSE 0 END), 0) AS high_reqs,
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'medium' THEN u.request_count ELSE 0 END), 0) AS medium_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'light' THEN u.request_count ELSE 0 END), 0) AS light_reqs,
+          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('low', 'light') THEN u.request_count ELSE 0 END), 0) AS low_reqs,
+          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('none', 'unknown') THEN u.request_count ELSE 0 END), 0) AS none_reqs,
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.request_count ELSE 0 END), 0) AS total_reqs,
           ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS units_5h,
           COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
@@ -669,9 +777,9 @@ const server = http.createServer(async (req, res) => {
           ON m.member_id = u.member_id AND u.ts_bucket >= ?
         WHERE m.group_id = ?
         GROUP BY m.member_id
-        ORDER BY m.active DESC, weighted_units DESC, total_tokens DESC
+        ORDER BY m.active DESC, units_7d DESC, units_5h DESC, total_tokens DESC
       `).all(
-        since, since, since, since, since, since, since, since,
+        since, since, since, since, since, since, since, since, since, since,
         since5h, since5h, since7d, since7d,
         Math.min(since, since7d), groupId
       );
@@ -706,20 +814,46 @@ const server = http.createServer(async (req, res) => {
       const totalUnitsWin = rawLeaderboard.reduce((s, m) => s + Number(m.weighted_units || 0), 0);
       const totalTokensWin = rawLeaderboard.reduce((s, m) => s + Number(m.total_tokens || 0), 0);
 
-      const leaderboard = rawLeaderboard.map(m => ({
-        ...m,
-        share_5h_pct: totalUnits5h > 0 ? Number((Number(m.units_5h || 0) / totalUnits5h * 100).toFixed(1)) : 0,
-        share_7d_pct: totalUnits7d > 0 ? Number((Number(m.units_7d || 0) / totalUnits7d * 100).toFixed(1)) : 0,
-        share_window_pct: totalUnitsWin > 0 ? Number((Number(m.weighted_units || 0) / totalUnitsWin * 100).toFixed(1)) : 0,
-        active_devices_24h: devCountMap.get(m.member_id) || 0,
-        shared_host_peers: sharedHostMap.get(m.member_id) || 0
-      }));
+      const quotaHistory = db.prepare(`
+        SELECT * FROM quota_checks WHERE group_id = ? ORDER BY checked_at DESC LIMIT 10
+      `).all(groupId);
+
+      const latestWeekly = quotaHistory.find(q => q.pool_type === 'weekly') || null;
+      const latest5h = quotaHistory.find(q => q.pool_type === '5h') || null;
+
+      const cumUnitsRow = db.prepare(`
+        SELECT ROUND(COALESCE(SUM(weighted_units), 0), 3) AS total_units FROM usage_buckets WHERE group_id = ?
+      `).get(groupId);
+      const cumUnitsAll = Number(cumUnitsRow.total_units || 0);
+
+      const est5h = getPoolEstimate(groupId, '5h', latest5h, cumUnitsAll);
+      const estWeekly = getPoolEstimate(groupId, 'weekly', latestWeekly, cumUnitsAll);
+
+      const leaderboard = rawLeaderboard.map(m => {
+        const share5h = totalUnits5h > 0 ? Number((Number(m.units_5h || 0) / totalUnits5h * 100).toFixed(1)) : 0;
+        const share7d = totalUnits7d > 0 ? Number((Number(m.units_7d || 0) / totalUnits7d * 100).toFixed(1)) : 0;
+        const shareWin = totalUnitsWin > 0 ? Number((Number(m.weighted_units || 0) / totalUnitsWin * 100).toFixed(1)) : 0;
+        return {
+          ...m,
+          share_5h_pct: share5h,
+          share_7d_pct: share7d,
+          share_window_pct: shareWin,
+          est_official_5h_used_pct: est5h.used_pct !== null ? Number((est5h.used_pct * share5h / 100).toFixed(1)) : null,
+          est_official_7d_used_pct: estWeekly.used_pct !== null ? Number((estWeekly.used_pct * share7d / 100).toFixed(1)) : null,
+          active_devices_24h: devCountMap.get(m.member_id) || 0,
+          shared_host_peers: sharedHostMap.get(m.member_id) || 0
+        };
+      });
 
       const byModelAndTier = db.prepare(`
         SELECT
           m.display_name,
           u.model,
-          u.thinking_tier,
+          CASE u.thinking_tier
+            WHEN 'light' THEN 'low'
+            WHEN 'heavy' THEN 'high'
+            ELSE u.thinking_tier
+          END AS thinking_tier,
           SUM(u.request_count) AS requests,
           SUM(u.input_tokens) AS input_tokens,
           SUM(u.output_tokens) AS output_tokens,
@@ -729,7 +863,7 @@ const server = http.createServer(async (req, res) => {
         FROM usage_buckets u
         JOIN members m ON m.member_id = u.member_id
         WHERE u.group_id = ? AND u.ts_bucket >= ?
-        GROUP BY m.member_id, u.model, u.thinking_tier
+        GROUP BY m.member_id, u.model, thinking_tier
         ORDER BY SUM(u.weighted_units) DESC
       `).all(groupId, since);
 
@@ -737,14 +871,22 @@ const server = http.createServer(async (req, res) => {
         SELECT * FROM alerts WHERE group_id = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 50
       `).all(groupId);
 
-      const quotaHistory = db.prepare(`
-        SELECT * FROM quota_checks WHERE group_id = ? ORDER BY checked_at DESC LIMIT 10
-      `).all(groupId);
-
       return sendJson(res, 200, {
         group_id: groupId,
         window_hours: hours,
         group_info: groupInfo,
+        family_pools: {
+          pool_5h: {
+            ...est5h,
+            group_units_5h: Number(totalUnits5h.toFixed(2)),
+            group_tokens_5h: totalTokens5h
+          },
+          pool_weekly: {
+            ...estWeekly,
+            group_units_7d: Number(totalUnits7d.toFixed(2)),
+            group_tokens_7d: totalTokens7d
+          }
+        },
         pool_summary: {
           total_units_5h: Number(totalUnits5h.toFixed(2)),
           total_tokens_5h: totalTokens5h,
@@ -754,13 +896,321 @@ const server = http.createServer(async (req, res) => {
           total_tokens_window: totalTokensWin
         },
         reconciliation: {
-          latest_weekly: quotaHistory.find(q => q.pool_type === 'weekly') || null,
-          latest_5h: quotaHistory.find(q => q.pool_type === '5h') || null,
+          latest_weekly: latestWeekly,
+          latest_5h: latest5h,
           history: quotaHistory
         },
         leaderboard,
         breakdown: byModelAndTier,
         alerts: activeAlerts
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/admin/member-detail') {
+      const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
+      const memberId = String(url.searchParams.get('member_id') || '').trim();
+      if (!memberId) return sendJson(res, 400, { error: 'member_id 必填' });
+
+      const member = db.prepare(`SELECT * FROM members WHERE group_id = ? AND member_id = ?`).get(groupId, memberId);
+      if (!member) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+
+      const now = nowSec();
+      const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
+      const monthRange = parseMonthRange(url.searchParams.get('month'), tzOffsetMin, now);
+
+      // 1. Monthly overview & daily series for this member
+      const monthRows = db.prepare(`
+        SELECT ts_bucket, input_tokens, output_tokens, thinking_tokens, cache_read_tokens, weighted_units, request_count
+        FROM usage_buckets
+        WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
+      `).all(groupId, memberId, monthRange.startSec, monthRange.endSec);
+
+      const dayMap = new Map();
+      for (let d = 1; d <= monthRange.daysInMonth; d++) {
+        const key = `${monthRange.year}-${pad2(monthRange.monthNum)}-${pad2(d)}`;
+        dayMap.set(key, {
+          date: key,
+          day: d,
+          input_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          cache_read_tokens: 0,
+          total_tokens: 0,
+          weighted_units: 0,
+          request_count: 0
+        });
+      }
+
+      const monthSummary = {
+        input_tokens: 0,
+        output_tokens: 0,
+        thinking_tokens: 0,
+        cache_read_tokens: 0,
+        total_tokens: 0,
+        weighted_units: 0,
+        request_count: 0,
+        active_days: 0
+      };
+
+      for (const r of monthRows) {
+        const ds = localDateStrFromSec(r.ts_bucket, tzOffsetMin);
+        const slot = dayMap.get(ds);
+        const inT = Number(r.input_tokens || 0);
+        const outT = Number(r.output_tokens || 0);
+        const thT = Number(r.thinking_tokens || 0);
+        const caT = Number(r.cache_read_tokens || 0);
+        const totT = inT + outT + thT;
+        const wu = Number(r.weighted_units || 0);
+        const rc = Number(r.request_count || 0);
+        if (slot) {
+          slot.input_tokens += inT;
+          slot.output_tokens += outT;
+          slot.thinking_tokens += thT;
+          slot.cache_read_tokens += caT;
+          slot.total_tokens += totT;
+          slot.weighted_units = Number((slot.weighted_units + wu).toFixed(2));
+          slot.request_count += rc;
+        }
+        monthSummary.input_tokens += inT;
+        monthSummary.output_tokens += outT;
+        monthSummary.thinking_tokens += thT;
+        monthSummary.cache_read_tokens += caT;
+        monthSummary.total_tokens += totT;
+        monthSummary.weighted_units = Number((monthSummary.weighted_units + wu).toFixed(2));
+        monthSummary.request_count += rc;
+      }
+
+      const days = [...dayMap.values()];
+      monthSummary.active_days = days.filter(d => d.total_tokens > 0).length;
+
+      // Determine selected date: requested date, else latest active day in month, else today if in month else 1st
+      const todayStr = localDateStrFromSec(now, tzOffsetMin);
+      let reqDate = url.searchParams.get('date');
+      if (!reqDate || !reqDate.startsWith(monthRange.month + '-')) {
+        const activeDays = days.filter(d => d.total_tokens > 0);
+        if (activeDays.length > 0) {
+          reqDate = activeDays[activeDays.length - 1].date;
+        } else if (todayStr.startsWith(monthRange.month + '-')) {
+          reqDate = todayStr;
+        } else {
+          reqDate = `${monthRange.month}-01`;
+        }
+      }
+      const dateRange = parseDateRange(reqDate, tzOffsetMin, now);
+
+      // 2. Daily 5h slices + rolling 7d weekly window share ending at dateRange.endSec
+      const isToday = dateRange.date === todayStr;
+      const effectiveEnd = isToday ? Math.min(dateRange.endSec, now + 300) : dateRange.endSec;
+      const weeklyStart = effectiveEnd - 7 * 86400;
+
+      const dayGroupRows = db.prepare(`
+        SELECT member_id, ts_bucket,
+          (input_tokens + output_tokens + thinking_tokens) AS total_tokens,
+          weighted_units
+        FROM usage_buckets
+        WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
+      `).all(groupId, dateRange.startSec, dateRange.endSec);
+
+      const sliceDefs = [
+        { label: '00:00-05:00', startH: 0, endH: 5 },
+        { label: '05:00-10:00', startH: 5, endH: 10 },
+        { label: '10:00-15:00', startH: 10, endH: 15 },
+        { label: '15:00-20:00', startH: 15, endH: 20 },
+        { label: '20:00-24:00', startH: 20, endH: 24 }
+      ];
+      const windows5h = sliceDefs.map(s => ({
+        label: s.label,
+        startSec: dateRange.startSec + s.startH * 3600,
+        endSec: dateRange.startSec + s.endH * 3600,
+        member_units: 0,
+        member_tokens: 0,
+        group_units: 0,
+        group_tokens: 0,
+        share_pct: 0
+      }));
+
+      let memberDayUnits = 0;
+      let memberDayTokens = 0;
+      let groupDayUnits = 0;
+      let groupDayTokens = 0;
+
+      for (const r of dayGroupRows) {
+        const wu = Number(r.weighted_units || 0);
+        const tk = Number(r.total_tokens || 0);
+        groupDayUnits += wu;
+        groupDayTokens += tk;
+        const isMe = r.member_id === memberId;
+        if (isMe) {
+          memberDayUnits += wu;
+          memberDayTokens += tk;
+        }
+        const slice = windows5h.find(w => r.ts_bucket >= w.startSec && r.ts_bucket < w.endSec);
+        if (slice) {
+          slice.group_units += wu;
+          slice.group_tokens += tk;
+          if (isMe) {
+            slice.member_units += wu;
+            slice.member_tokens += tk;
+          }
+        }
+      }
+
+      for (const w of windows5h) {
+        w.member_units = Number(w.member_units.toFixed(2));
+        w.group_units = Number(w.group_units.toFixed(2));
+        w.share_pct = w.group_units > 0 ? Number((w.member_units / w.group_units * 100).toFixed(1)) : 0;
+      }
+
+      const activeSlices = windows5h.filter(w => w.member_units > 0);
+      const peakSlice = activeSlices.sort((a, b) => b.member_units - a.member_units)[0] || null;
+
+      let live5h = null;
+      if (isToday) {
+        const liveRows = db.prepare(`
+          SELECT
+            SUM(CASE WHEN member_id = ? THEN weighted_units ELSE 0 END) AS m_units,
+            SUM(CASE WHEN member_id = ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS m_tokens,
+            SUM(weighted_units) AS g_units,
+            SUM(input_tokens + output_tokens + thinking_tokens) AS g_tokens
+          FROM usage_buckets
+          WHERE group_id = ? AND ts_bucket >= ?
+        `).get(memberId, memberId, groupId, now - 5 * 3600);
+        const mu = Number(liveRows.m_units || 0);
+        const gu = Number(liveRows.g_units || 0);
+        live5h = {
+          member_units: Number(mu.toFixed(2)),
+          member_tokens: Number(liveRows.m_tokens || 0),
+          group_units: Number(gu.toFixed(2)),
+          group_tokens: Number(liveRows.g_tokens || 0),
+          share_pct: gu > 0 ? Number((mu / gu * 100).toFixed(1)) : 0
+        };
+      }
+
+      const weeklyRow = db.prepare(`
+        SELECT
+          SUM(CASE WHEN member_id = ? THEN weighted_units ELSE 0 END) AS m_units,
+          SUM(CASE WHEN member_id = ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS m_tokens,
+          SUM(weighted_units) AS g_units,
+          SUM(input_tokens + output_tokens + thinking_tokens) AS g_tokens
+        FROM usage_buckets
+        WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
+      `).get(memberId, memberId, groupId, weeklyStart, effectiveEnd);
+
+      const wmUnits = Number(weeklyRow.m_units || 0);
+      const wgUnits = Number(weeklyRow.g_units || 0);
+
+      // 3. Model x 4-tier thinking breakdown on selected date
+      const rawModels = db.prepare(`
+        SELECT
+          model,
+          CASE thinking_tier
+            WHEN 'light' THEN 'low'
+            WHEN 'heavy' THEN 'high'
+            ELSE thinking_tier
+          END AS tier,
+          SUM(request_count) AS requests,
+          SUM(input_tokens) AS input_tokens,
+          SUM(output_tokens) AS output_tokens,
+          SUM(thinking_tokens) AS thinking_tokens,
+          SUM(cache_read_tokens) AS cache_read_tokens,
+          SUM(input_tokens + output_tokens + thinking_tokens) AS total_tokens,
+          ROUND(SUM(weighted_units), 2) AS weighted_units
+        FROM usage_buckets
+        WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
+        GROUP BY model, tier
+        ORDER BY SUM(input_tokens + output_tokens + thinking_tokens) DESC
+      `).all(groupId, memberId, dateRange.startSec, dateRange.endSec);
+
+      const tierOrder = ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'];
+      const modelGroupMap = new Map();
+      for (const r of rawModels) {
+        const entry = modelGroupMap.get(r.model) || {
+          model: r.model,
+          total_tokens: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          cache_read_tokens: 0,
+          weighted_units: 0,
+          requests: 0,
+          tiers_map: {}
+        };
+        const tKey = tierOrder.includes(r.tier) ? r.tier : 'unknown';
+        entry.total_tokens += Number(r.total_tokens || 0);
+        entry.input_tokens += Number(r.input_tokens || 0);
+        entry.output_tokens += Number(r.output_tokens || 0);
+        entry.thinking_tokens += Number(r.thinking_tokens || 0);
+        entry.cache_read_tokens += Number(r.cache_read_tokens || 0);
+        entry.weighted_units = Number((entry.weighted_units + Number(r.weighted_units || 0)).toFixed(2));
+        entry.requests += Number(r.requests || 0);
+        entry.tiers_map[tKey] = {
+          tier: tKey,
+          requests: Number(r.requests || 0),
+          input_tokens: Number(r.input_tokens || 0),
+          output_tokens: Number(r.output_tokens || 0),
+          thinking_tokens: Number(r.thinking_tokens || 0),
+          cache_read_tokens: Number(r.cache_read_tokens || 0),
+          total_tokens: Number(r.total_tokens || 0),
+          weighted_units: Number(r.weighted_units || 0)
+        };
+        modelGroupMap.set(r.model, entry);
+      }
+
+      const modelsBreakdown = [...modelGroupMap.values()]
+        .sort((a, b) => b.total_tokens - a.total_tokens)
+        .map(m => ({
+          model: m.model,
+          total_tokens: m.total_tokens,
+          input_tokens: m.input_tokens,
+          output_tokens: m.output_tokens,
+          thinking_tokens: m.thinking_tokens,
+          cache_read_tokens: m.cache_read_tokens,
+          weighted_units: m.weighted_units,
+          requests: m.requests,
+          tiers: ['xhigh', 'high', 'medium', 'low', 'none'].map(t => m.tiers_map[t] || {
+            tier: t,
+            requests: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            thinking_tokens: 0,
+            cache_read_tokens: 0,
+            total_tokens: 0,
+            weighted_units: 0
+          })
+        }));
+
+      return sendJson(res, 200, {
+        group_id: groupId,
+        member: {
+          member_id: member.member_id,
+          display_name: member.display_name,
+          active: member.active
+        },
+        monthly: {
+          month: monthRange.month,
+          summary: monthSummary,
+          days
+        },
+        daily: {
+          date: dateRange.date,
+          is_today: isToday,
+          member_units_day: Number(memberDayUnits.toFixed(2)),
+          member_tokens_day: memberDayTokens,
+          group_units_day: Number(groupDayUnits.toFixed(2)),
+          group_tokens_day: groupDayTokens,
+          day_share_pct: groupDayUnits > 0 ? Number((memberDayUnits / groupDayUnits * 100).toFixed(1)) : 0,
+          live_5h: live5h,
+          peak_5h: peakSlice,
+          windows_5h: windows5h.map(({ startSec, endSec, ...rest }) => rest),
+          weekly_7d: {
+            member_units: Number(wmUnits.toFixed(2)),
+            member_tokens: Number(weeklyRow.m_tokens || 0),
+            group_units: Number(wgUnits.toFixed(2)),
+            group_tokens: Number(weeklyRow.g_tokens || 0),
+            share_pct: wgUnits > 0 ? Number((wmUnits / wgUnits * 100).toFixed(1)) : 0
+          }
+        },
+        models_breakdown: modelsBreakdown
       });
     }
 
@@ -799,5 +1249,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.3 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.4 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });
