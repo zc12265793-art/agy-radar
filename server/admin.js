@@ -129,7 +129,8 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     const ago = m.last_heartbeat_at ? Math.round((now - m.last_heartbeat_at) / 60) : null;
     const alive = m.active && ago !== null && ago <= 65;
     const dotCls = !m.active ? 'off' : !alive ? 'off' : m.last_account_mode === 'personal_standby' ? 'standby' : 'on';
-    const stTitle = !m.active ? '已停用' : !alive ? (ago === null ? '未连接' : `失联${ago}m`) : m.last_account_mode === 'personal_standby' ? '个人号待机' : `在线 ${ago}m前`;
+    const stTitle = !m.active ? '已停用' : !alive ? (ago === null ? '未连接' : `失联${ago}m`) : m.last_account_mode === 'personal_standby' ? '⏸ 切个人号·免计' : `在线 ${ago}m前`;
+    const hashTag = m.account_hash_prefix ? `<span class="badge green" title="已绑定邮箱 SHA-256 哈希防串号">🔒 ${esc(m.account_hash_prefix)}</span>` : '';
 
     const poolBlocks = poolKeys.map(pk => {
       const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: 0, tokens_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: 0 };
@@ -163,7 +164,7 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
         <span class="muted">${esc(stTitle)}</span>
       </div>
       ${poolBlocks}
-      ${risks.length ? `<div class="risk-row">${risks.join('')}</div>` : ''}
+      <div class="risk-row">${hashTag}${risks.join('')}</div>
     </div>`;
   }).join('');
 }

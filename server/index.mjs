@@ -114,8 +114,11 @@ db.exec(`
   );
 `);
 
+const DEFAULT_BILLING_START_AT = 1798041600; // 2026-12-24 00:00:00 UTC+8
+
 for (const sql of [
   `ALTER TABLE groups ADD COLUMN last_official_total_tokens INTEGER DEFAULT 0`,
+  `ALTER TABLE groups ADD COLUMN billing_start_at INTEGER DEFAULT ${DEFAULT_BILLING_START_AT}`,
   `ALTER TABLE groups ADD COLUMN official_5h_remaining_pct REAL`,
   `ALTER TABLE groups ADD COLUMN official_5h_reset_time TEXT`,
   `ALTER TABLE groups ADD COLUMN official_5h_updated_at INTEGER`,
@@ -130,6 +133,18 @@ for (const sql of [
 ]) {
   try { db.exec(sql); } catch {}
 }
+
+// 确保现有家庭组生效起始时间不为空，并清理生效前的旧数据桶
+db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at <= 0`).run(DEFAULT_BILLING_START_AT);
+db.exec(`
+  DELETE FROM usage_buckets
+  WHERE EXISTS (
+    SELECT 1 FROM groups g
+    WHERE g.group_id = usage_buckets.group_id
+      AND g.billing_start_at IS NOT NULL
+      AND usage_buckets.ts_bucket < g.billing_start_at
+  )
+`);
 
 const sha256 = (str) => crypto.createHash('sha256').update(String(str)).digest('hex');
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -315,10 +330,16 @@ function getGroupRules(groupId) {
   };
 }
 
+function getGroupBillingStartAt(groupId) {
+  const row = db.prepare(`SELECT billing_start_at FROM groups WHERE group_id = ?`).get(groupId);
+  return row && Number(row.billing_start_at) > 0 ? Number(row.billing_start_at) : DEFAULT_BILLING_START_AT;
+}
+
 function buildMuseEvaluation(groupId) {
   const now = nowSec();
-  const since5h = now - 5 * 3600;
-  const since7d = now - 168 * 3600;
+  const billingStart = getGroupBillingStartAt(groupId);
+  const since5h = Math.max(now - 5 * 3600, billingStart);
+  const since7d = Math.max(now - 168 * 3600, billingStart);
   const grp = db.prepare(`SELECT * FROM groups WHERE group_id = ?`).get(groupId) || {};
   const rules = getGroupRules(groupId);
 
@@ -733,6 +754,7 @@ const server = http.createServer(async (req, res) => {
           updated_at = excluded.updated_at
       `);
 
+      const billingStart = getGroupBillingStartAt(member.group_id);
       let accepted = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -747,6 +769,7 @@ const server = http.createServer(async (req, res) => {
           const rawTs = Number(b.ts_bucket);
           if (!Number.isFinite(rawTs) || rawTs <= 0 || rawTs > ts + 600) continue;
           const alignedBucket = Math.floor(rawTs / 300) * 300;
+          if (alignedBucket < billingStart) continue;
 
           const tier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
           const model = sanitizeIdent(b.model, 'unknown');
@@ -1048,9 +1071,10 @@ const server = http.createServer(async (req, res) => {
       const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
       const hours = Math.max(1, Math.min(87600, Number(url.searchParams.get('hours') || 168)));
       const now = nowSec();
-      const since = now - hours * 3600;
-      const since5h = now - 5 * 3600;
-      const since7d = now - 168 * 3600;
+      const billingStart = getGroupBillingStartAt(groupId);
+      const since = Math.max(now - hours * 3600, billingStart);
+      const since5h = Math.max(now - 5 * 3600, billingStart);
+      const since7d = Math.max(now - 168 * 3600, billingStart);
       const since24h = now - 24 * 3600;
 
       const groupInfo = db.prepare(`SELECT * FROM groups WHERE group_id = ?`).get(groupId) || null;
@@ -1060,6 +1084,7 @@ const server = http.createServer(async (req, res) => {
           m.member_id,
           m.display_name,
           m.active,
+          m.allowed_account_hash,
           m.last_heartbeat_at,
           m.last_client_version,
           m.last_account_mode,
@@ -1251,6 +1276,8 @@ const server = http.createServer(async (req, res) => {
 
         return {
           ...m,
+          allowed_account_hash: undefined,
+          account_hash_prefix: m.allowed_account_hash ? String(m.allowed_account_hash).slice(0, 8) : '',
           share_5h_pct: share5h,
           share_7d_pct: share7d,
           share_window_pct: shareWin,
@@ -1335,15 +1362,16 @@ const server = http.createServer(async (req, res) => {
       if (!member) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
 
       const now = nowSec();
+      const billingStart = getGroupBillingStartAt(groupId);
       const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
       const monthRange = parseMonthRange(url.searchParams.get('month'), tzOffsetMin, now);
 
-      // 1. Monthly overview & daily series for this member
+      // 1. Monthly overview & daily series for this member (clamped by billingStart)
       const monthRows = db.prepare(`
         SELECT ts_bucket, input_tokens, output_tokens, thinking_tokens, cache_read_tokens, weighted_units, request_count
         FROM usage_buckets
         WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, memberId, monthRange.startSec, monthRange.endSec);
+      `).all(groupId, memberId, Math.max(monthRange.startSec, billingStart), monthRange.endSec);
 
       const dayMap = new Map();
       for (let d = 1; d <= monthRange.daysInMonth; d++) {
@@ -1418,10 +1446,11 @@ const server = http.createServer(async (req, res) => {
       }
       const dateRange = parseDateRange(reqDate, tzOffsetMin, now);
 
-      // 2. Daily 5h slices + rolling 7d weekly window share ending at dateRange.endSec
+      // 2. Daily 5h slices + rolling 7d weekly window share ending at dateRange.endSec (clamped by billingStart)
       const isToday = dateRange.date === todayStr;
       const effectiveEnd = isToday ? Math.min(dateRange.endSec, now + 300) : dateRange.endSec;
-      const weeklyStart = effectiveEnd - 7 * 86400;
+      const weeklyStart = Math.max(effectiveEnd - 7 * 86400, billingStart);
+      const dayEffectiveStart = Math.max(dateRange.startSec, billingStart);
 
       const dayGroupRows = db.prepare(`
         SELECT member_id, ts_bucket,
@@ -1429,7 +1458,7 @@ const server = http.createServer(async (req, res) => {
           weighted_units
         FROM usage_buckets
         WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, dateRange.startSec, dateRange.endSec);
+      `).all(groupId, dayEffectiveStart, dateRange.endSec);
 
       const sliceDefs = [
         { label: '00:00-05:00', startH: 0, endH: 5 },
@@ -1541,7 +1570,7 @@ const server = http.createServer(async (req, res) => {
         WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
         GROUP BY model, tier
         ORDER BY SUM(input_tokens + output_tokens + thinking_tokens) DESC
-      `).all(groupId, memberId, dateRange.startSec, dateRange.endSec);
+      `).all(groupId, memberId, dayEffectiveStart, dateRange.endSec);
 
       const tierOrder = ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'];
       const modelGroupMap = new Map();
