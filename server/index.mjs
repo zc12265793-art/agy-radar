@@ -144,6 +144,14 @@ function normalizeTier(raw) {
   return 'unknown';
 }
 
+function classifyModelPool(model) {
+  const m = String(model || '').toLowerCase();
+  if (/claude|sonnet|opus|haiku|gpt|o1|o3|o4|codex|openai|anthropic/.test(m)) {
+    return 'Claude & GPT';
+  }
+  return 'Gemini';
+}
+
 function getPoolEstimate(groupId, poolType, latestCheck, currentCumUnits) {
   if (!latestCheck) {
     return {
@@ -375,8 +383,17 @@ function buildMuseEvaluation(groupId) {
 
   const lines = [
     `🛰️ 家庭组 [${groupId}] 额度播报`,
-    `• 官方剩余：5h 池 ${rem5h !== null ? rem5h + '%' : '待同步'} ｜ 周池 ${remWk !== null ? remWk + '%' : '待同步'}`
+    `• Gemini 池：5h 剩 ${rem5h !== null ? rem5h + '%' : '待同步'} ｜ 周池剩 ${remWk !== null ? remWk + '%' : '待同步'}`
   ];
+  let extraPools = [];
+  if (grp.official_pools_json) {
+    try { extraPools = JSON.parse(grp.official_pools_json); } catch {}
+  }
+  for (const p of extraPools) {
+    if (p && p.pool_key && p.pool_key !== 'Gemini') {
+      lines.push(`• ${p.pool_key} 池：5h 剩 ${p.remaining_pct !== null ? p.remaining_pct + '%' : '-'} ｜ 周池剩 ${p.weekly_remaining_pct !== null ? p.weekly_remaining_pct + '%' : '-'}`);
+    }
+  }
   if (reasons.length > 0) {
     lines.push('• 超标/预警：', ...reasons.map(x => `  - ${x}`));
   } else {
@@ -1081,11 +1098,89 @@ const server = http.createServer(async (req, res) => {
       if (groupInfo && groupInfo.official_pools_json) {
         try { officialPools = JSON.parse(groupInfo.official_pools_json); } catch {}
       }
+      if (!officialPools.length) {
+        officialPools = [{
+          pool_key: 'Gemini',
+          remaining_pct: est5h.remaining_pct,
+          reset_time: est5h.reset_time || null,
+          weekly_remaining_pct: estWeekly.remaining_pct,
+          weekly_reset_time: estWeekly.reset_time || null
+        }];
+      }
+
+      // 按模型归属分别统计每个成员在各额度池（Gemini / Claude & GPT）的 5h 与 7d 真实 Tokens
+      const poolBucketRows = db.prepare(`
+        SELECT member_id, model,
+          SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS tok_5h,
+          SUM(input_tokens + output_tokens + thinking_tokens) AS tok_7d
+        FROM usage_buckets
+        WHERE group_id = ? AND ts_bucket >= ?
+        GROUP BY member_id, model
+      `).all(since5h, groupId, since7d);
+
+      const groupPoolTotals = {};
+      const memberPoolTotals = {};
+      for (const p of officialPools) {
+        groupPoolTotals[p.pool_key] = { tokens_5h: 0, tokens_7d: 0 };
+      }
+      for (const r of poolBucketRows) {
+        const pk = classifyModelPool(r.model);
+        if (!groupPoolTotals[pk]) groupPoolTotals[pk] = { tokens_5h: 0, tokens_7d: 0 };
+        const t5 = Number(r.tok_5h || 0);
+        const t7 = Number(r.tok_7d || 0);
+        groupPoolTotals[pk].tokens_5h += t5;
+        groupPoolTotals[pk].tokens_7d += t7;
+        if (!memberPoolTotals[r.member_id]) memberPoolTotals[r.member_id] = {};
+        if (!memberPoolTotals[r.member_id][pk]) memberPoolTotals[r.member_id][pk] = { tokens_5h: 0, tokens_7d: 0 };
+        memberPoolTotals[r.member_id][pk].tokens_5h += t5;
+        memberPoolTotals[r.member_id][pk].tokens_7d += t7;
+      }
+
+      const enrichedOfficialPools = officialPools.map(p => {
+        const tot = groupPoolTotals[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
+        const rem5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? Number(p.remaining_pct) : null;
+        const rem7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? Number(p.weekly_remaining_pct) : null;
+        const used5 = rem5 !== null ? Number((100 - rem5).toFixed(1)) : null;
+        const used7 = rem7 !== null ? Number((100 - rem7).toFixed(1)) : null;
+        return {
+          pool_key: p.pool_key,
+          remaining_5h_pct: rem5,
+          used_5h_pct: used5,
+          reset_5h_time: p.reset_time || null,
+          remaining_weekly_pct: rem7,
+          used_weekly_pct: used7,
+          reset_weekly_time: p.weekly_reset_time || null,
+          reported_tokens_5h: tot.tokens_5h,
+          reported_tokens_7d: tot.tokens_7d,
+          has_unreported_drain: Boolean((used5 !== null && used5 >= 3 && tot.tokens_5h === 0) || (used7 !== null && used7 >= 3 && tot.tokens_7d === 0)),
+          updated_at: groupInfo?.official_5h_updated_at || est5h.checked_at || null
+        };
+      });
+
+      const activeReportedMemberCount = rawLeaderboard.filter(m => m.active && m.last_heartbeat_at).length;
 
       const leaderboard = rawLeaderboard.map(m => {
         const share5h = totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0;
         const share7d = totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0;
         const shareWin = totalTokensWin > 0 ? Number((Number(m.total_tokens || 0) / totalTokensWin * 100).toFixed(1)) : 0;
+
+        const poolsUsage = {};
+        for (const ep of enrichedOfficialPools) {
+          const pk = ep.pool_key;
+          const mt = (memberPoolTotals[m.member_id] && memberPoolTotals[m.member_id][pk]) || { tokens_5h: 0, tokens_7d: 0 };
+          const gt = groupPoolTotals[pk] || { tokens_5h: 0, tokens_7d: 0 };
+          const pShare5 = gt.tokens_5h > 0 ? Number((mt.tokens_5h / gt.tokens_5h * 100).toFixed(1)) : 0;
+          const pShare7 = gt.tokens_7d > 0 ? Number((mt.tokens_7d / gt.tokens_7d * 100).toFixed(1)) : 0;
+          poolsUsage[pk] = {
+            tokens_5h: mt.tokens_5h,
+            share_5h_pct: pShare5,
+            est_pool_5h_used_pct: (ep.used_5h_pct !== null && mt.tokens_5h > 0) ? Number((ep.used_5h_pct * pShare5 / 100).toFixed(1)) : 0,
+            tokens_7d: mt.tokens_7d,
+            share_7d_pct: pShare7,
+            est_pool_7d_used_pct: (ep.used_weekly_pct !== null && mt.tokens_7d > 0) ? Number((ep.used_weekly_pct * pShare7 / 100).toFixed(1)) : 0
+          };
+        }
+
         return {
           ...m,
           share_5h_pct: share5h,
@@ -1093,6 +1188,7 @@ const server = http.createServer(async (req, res) => {
           share_window_pct: shareWin,
           est_official_5h_used_pct: est5h.used_pct !== null ? Number((est5h.used_pct * share5h / 100).toFixed(1)) : null,
           est_official_7d_used_pct: estWeekly.used_pct !== null ? Number((estWeekly.used_pct * share7d / 100).toFixed(1)) : null,
+          pools_usage: poolsUsage,
           active_devices_24h: devCountMap.get(m.member_id) || 0,
           shared_host_peers: sharedHostMap.get(m.member_id) || 0
         };
@@ -1130,6 +1226,7 @@ const server = http.createServer(async (req, res) => {
         group_info: groupInfo,
         rules: getGroupRules(groupId),
         family_pools: {
+          active_reported_members: activeReportedMemberCount,
           pool_5h: {
             ...est5h,
             group_units_5h: Number(totalUnits5h.toFixed(2)),
@@ -1140,7 +1237,7 @@ const server = http.createServer(async (req, res) => {
             group_units_7d: Number(totalUnits7d.toFixed(2)),
             group_tokens_7d: totalTokens7d
           },
-          official_pools: officialPools
+          official_pools: enrichedOfficialPools
         },
         pool_summary: {
           total_units_5h: Number(totalUnits5h.toFixed(2)),
@@ -1506,5 +1603,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v0.5 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v0.6 服务端已启动：http://0.0.0.0:${PORT}/admin`);
 });

@@ -45,31 +45,48 @@ const STATUS_MAP = {
   ghost_drain: '🚨 幽灵掉电'
 };
 
-function renderPoolCard(prefix, pool, label) {
-  const remEl = document.getElementById(prefix + 'Rem');
-  const barEl = document.getElementById(prefix + 'Bar');
-  const metaEl = document.getElementById(prefix + 'Meta');
-  const tokens = prefix === 'p5' ? pool.group_tokens_5h : pool.group_tokens_7d;
-  const units = prefix === 'p5' ? pool.group_units_5h : pool.group_units_7d;
-
-  if (pool.remaining_pct === null) {
-    remEl.innerHTML = `未校准 <small>全组已耗 ${fmtK(tokens)} tokens</small>`;
-    barEl.style.width = '0%';
-    metaEl.textContent = `全组本周期累计消耗 ${fmt(tokens)} tokens · 点击右上角「校准剩余 %」录入官方余量`;
+function renderOfficialPools(familyPools) {
+  const box = document.getElementById('officialPoolsGrid');
+  const pools = (familyPools && Array.isArray(familyPools.official_pools) && familyPools.official_pools.length)
+    ? familyPools.official_pools
+    : [];
+  if (!pools.length) {
+    box.innerHTML = '<div class="empty">暂无官方额度池数据，等待插件自动同步</div>';
     return;
   }
-
-  const showPct = pool.estimated_remaining_pct ?? pool.remaining_pct;
-  const isLive = pool.source === 'plugin_live';
-  const isEst = !isLive && pool.estimated_remaining_pct !== null && pool.estimated_remaining_pct !== pool.remaining_pct;
-  const tagText = isLive ? '插件实时同步' : (isEst ? `估算(校准 ${pool.remaining_pct}%)` : '官方校准');
-  remEl.innerHTML = `${showPct}% <small>${tagText}</small>`;
-  barEl.className = 'fill ' + poolColorClass(showPct);
-  barEl.style.width = Math.max(0, Math.min(100, showPct)) + '%';
-
-  const resetText = pool.reset_time ? ` · 重置 ${new Date(pool.reset_time).toLocaleString()}` : '';
-  const tsText = pool.checked_at ? new Date(pool.checked_at * 1000).toLocaleTimeString() : '-';
-  metaEl.textContent = `${label}全组已耗 ${fmtK(tokens)} tokens${resetText} · 更新于 ${tsText}`;
+  box.innerHTML = pools.map(p => {
+    const isClaude = /claude|gpt/i.test(p.pool_key);
+    const icon = isClaude ? '🟠' : '💎';
+    const r5 = p.remaining_5h_pct;
+    const r7 = p.remaining_weekly_pct;
+    const reset5 = p.reset_5h_time ? '重置 ' + new Date(p.reset_5h_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    const reset7 = p.reset_weekly_time ? '重置 ' + new Date(p.reset_weekly_time).toLocaleDateString() : '';
+    const warnHtml = p.has_unreported_drain
+      ? `<div class="pool-warn">⚠️ 官方 5h 已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，但已接入成员在该池上报为 0 tokens（说明存在未安装插件的小伙伴正在使用此池）</div>`
+      : '';
+    const upd = p.updated_at ? '插件实时同步于 ' + new Date(p.updated_at * 1000).toLocaleTimeString() : '待插件同步';
+    return `<div class="pool-card">
+      <div class="pool-head">
+        <span class="pool-title">${icon} ${esc(p.pool_key)} 额度池</span>
+        <span class="muted" style="font-size:11.5px;">${esc(upd)}</span>
+      </div>
+      <div class="pool-split">
+        <div class="pool-sub">
+          <div class="pool-sub-lbl">⚡ 5h 周期剩余 ${reset5 ? '· ' + reset5 : ''}</div>
+          <div class="pool-big">${r5 !== null ? r5 + '%' : '--%'}</div>
+          <div class="bar"><div class="fill ${poolColorClass(r5)}" style="width:${Math.max(0, Math.min(100, r5 ?? 0))}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:5px;">已接入上报：${fmtK(p.reported_tokens_5h)} tokens</div>
+        </div>
+        <div class="pool-sub">
+          <div class="pool-sub-lbl">📅 周额度剩余 ${reset7 ? '· ' + reset7 : ''}</div>
+          <div class="pool-big">${r7 !== null ? r7 + '%' : '--%'}</div>
+          <div class="bar"><div class="fill ${poolColorClass(r7)}" style="width:${Math.max(0, Math.min(100, r7 ?? 0))}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:5px;">已接入上报：${fmtK(p.reported_tokens_7d)} tokens</div>
+        </div>
+      </div>
+      ${warnHtml}
+    </div>`;
+  }).join('');
 }
 
 async function loadDashboard() {
@@ -79,15 +96,20 @@ async function loadDashboard() {
   const data = await res.json();
   lastDashData = data;
 
-  if (data.family_pools) {
-    renderPoolCard('p5', data.family_pools.pool_5h, '5h 池');
-    renderPoolCard('p7', data.family_pools.pool_weekly, '周池');
+  renderOfficialPools(data.family_pools);
+
+  const repCnt = data.family_pools?.active_reported_members || 0;
+  const subHint = document.getElementById('memberSubHint');
+  if (subHint) {
+    subHint.textContent = repCnt <= 1
+      ? '当前仅 1 位成员接入插件，未接入小伙伴的消耗暂未拆分 · 点击卡片查看月/日/模型4档明细'
+      : `已有 ${repCnt} 位成员接入实时上报 · 点击任意成员卡片查看月/日/模型4档明细`;
   }
 
   const alertBtn = document.getElementById('alertBtn');
   alertBtn.textContent = data.alerts.length > 0 ? `🚨 告警 (${data.alerts.length}) & 对账` : '⚖️ 对账与告警';
   renderAuditDrawer(data);
-  renderMemberGrid(data.leaderboard || []);
+  renderMemberGrid(data.leaderboard || [], data.family_pools?.official_pools || [], repCnt);
   renderManageList(data.leaderboard || []);
 
   if (selectedMemberId && (data.leaderboard || []).some(m => m.member_id === selectedMemberId)) {
@@ -95,12 +117,13 @@ async function loadDashboard() {
   }
 }
 
-function renderMemberGrid(members) {
+function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) {
   const grid = document.getElementById('memberGrid');
   if (!members.length) {
     grid.innerHTML = '<div class="empty">暂无家庭成员，点击右上角「➕ 成员管理」添加</div>';
     return;
   }
+  const poolKeys = officialPools.length ? officialPools.map(p => p.pool_key) : ['Gemini'];
   const now = Math.floor(Date.now() / 1000);
   grid.innerHTML = members.map(m => {
     const ago = m.last_heartbeat_at ? Math.round((now - m.last_heartbeat_at) / 60) : null;
@@ -108,14 +131,26 @@ function renderMemberGrid(members) {
     const dotCls = !m.active ? 'off' : !alive ? 'off' : m.last_account_mode === 'personal_standby' ? 'standby' : 'on';
     const stTitle = !m.active ? '已停用' : !alive ? (ago === null ? '未连接' : `失联${ago}m`) : m.last_account_mode === 'personal_standby' ? '个人号待机' : `在线 ${ago}m前`;
 
-    const s5 = Number(m.share_5h_pct || 0);
-    const s7 = Number(m.share_7d_pct || 0);
-    const hasOff5 = m.est_official_5h_used_pct !== null && m.est_official_5h_used_pct !== undefined;
-    const hasOff7 = m.est_official_7d_used_pct !== null && m.est_official_7d_used_pct !== undefined;
-    const main5Pct = hasOff5 ? Number(m.est_official_5h_used_pct) : s5;
-    const main7Pct = hasOff7 ? Number(m.est_official_7d_used_pct) : s7;
-    const sub5Extra = hasOff5 ? ` · 占全组已耗 ${s5}%` : ' · 占全组已耗';
-    const sub7Extra = hasOff7 ? ` · 占全组已耗 ${s7}%` : ' · 占全组已耗';
+    const poolBlocks = poolKeys.map(pk => {
+      const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: 0, tokens_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: 0 };
+      const isClaude = /claude|gpt/i.test(pk);
+      const p5 = Number(pu.est_pool_5h_used_pct || 0);
+      const p7 = Number(pu.est_pool_7d_used_pct || 0);
+      const note = activeReportedCount <= 1 && (pu.tokens_5h > 0 || pu.tokens_7d > 0) ? ' (待全员接入后精确分摊)' : '';
+      return `<div class="m-pool-box">
+        <div class="m-pool-tag ${isClaude ? 'claude' : ''}">${isClaude ? '🟠' : '💎'} ${esc(pk)} 池</div>
+        <div class="m-metric">
+          <div class="m-metric-row"><span>⚡ 5h 已用</span><strong>${pu.tokens_5h > 0 ? p5 + '%' : '0%'}</strong></div>
+          <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, p5)}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_5h)} tokens · 占已上报 ${pu.share_5h_pct}%${note}</div>
+        </div>
+        <div class="m-metric">
+          <div class="m-metric-row"><span>📅 周池已用</span><strong>${pu.tokens_7d > 0 ? p7 + '%' : '0%'}</strong></div>
+          <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, p7)}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_7d)} tokens · 占已上报 ${pu.share_7d_pct}%</div>
+        </div>
+      </div>`;
+    }).join('');
 
     const risks = [];
     if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
@@ -127,16 +162,7 @@ function renderMemberGrid(members) {
         <div class="m-name"><span class="dot ${dotCls}"></span>${esc(m.display_name)}</div>
         <span class="muted">${esc(stTitle)}</span>
       </div>
-      <div class="m-metric">
-        <div class="m-metric-row"><span>⚡ 5h 额度已用${hasOff5 ? '（占总池）' : ''}</span><strong>${main5Pct}%</strong></div>
-        <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, main5Pct)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_5h)} tokens${sub5Extra}</div>
-      </div>
-      <div class="m-metric">
-        <div class="m-metric-row"><span>📅 周额度已用${hasOff7 ? '（占总池）' : ''}</span><strong>${main7Pct}%</strong></div>
-        <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, main7Pct)}%"></div></div>
-        <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(m.tokens_7d)} tokens${sub7Extra}</div>
-      </div>
+      ${poolBlocks}
       ${risks.length ? `<div class="risk-row">${risks.join('')}</div>` : ''}
     </div>`;
   }).join('');
@@ -146,14 +172,14 @@ function selectMember(memberId) {
   selectedMemberId = memberId;
   selectedDate = '';
   document.getElementById('monthPicker').value = selectedMonth;
-  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || []);
+  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || [], lastDashData.family_pools?.official_pools || [], lastDashData.family_pools?.active_reported_members || 1);
   loadMemberDetail(memberId, selectedMonth, '');
 }
 
 function closeDetail() {
   selectedMemberId = null;
   document.getElementById('detailPanel').style.display = 'none';
-  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || []);
+  if (lastDashData) renderMemberGrid(lastDashData.leaderboard || [], lastDashData.family_pools?.official_pools || [], lastDashData.family_pools?.active_reported_members || 1);
 }
 
 function onMonthChange() {

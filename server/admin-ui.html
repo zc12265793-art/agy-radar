@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v0.5 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=0.5.1" />
+  <title>agy-radar v0.6 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=0.6.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v0.5</small></h1>
+          <h1>agy-radar <small>v0.6</small></h1>
           <div class="sub">家庭组额度与思考强度雷达</div>
         </div>
       </div>
@@ -26,35 +26,17 @@
       </div>
     </header>
 
-    <!-- 1. 家庭组双池总剩余大卡片 -->
+    <!-- 1. 家庭组各官方额度池剩余（按 Gemini / Claude & GPT 分池展示） -->
     <section class="section">
-      <div class="pool-grid">
-        <div class="pool-card" id="pool5hCard">
-          <div class="pool-head">
-            <span class="pool-title">⚡ 家庭组 5h 额度池剩余</span>
-            <button class="btn xs" onclick="openCalibrate('5h')">校准剩余 %</button>
-          </div>
-          <div class="pool-big" id="p5Rem">--%</div>
-          <div class="bar lg"><div class="fill c-5h" id="p5Bar" style="width:0%"></div></div>
-          <div class="pool-meta" id="p5Meta">点击右上角录入官方剩余 %</div>
-        </div>
-
-        <div class="pool-card" id="pool7dCard">
-          <div class="pool-head">
-            <span class="pool-title">📅 家庭组周额度池剩余</span>
-            <button class="btn xs" onclick="openCalibrate('weekly')">校准剩余 %</button>
-          </div>
-          <div class="pool-big" id="p7Rem">--%</div>
-          <div class="bar lg"><div class="fill c-7d" id="p7Bar" style="width:0%"></div></div>
-          <div class="pool-meta" id="p7Meta">点击右上角录入官方剩余 %</div>
-        </div>
+      <div class="pool-grid" id="officialPoolsGrid">
+        <div class="empty">请输入 ADMIN_KEY 后点击刷新，加载家庭组官方多池剩余额度</div>
       </div>
     </section>
 
-    <!-- 2. 成员卡片网格（一眼看清每人 5h / 周额度已用，点击下钻） -->
+    <!-- 2. 成员卡片网格（一眼看清每人各池 5h / 周额度已用，点击下钻） -->
     <section class="section">
       <div class="sec-head">
-        <h2>👥 家庭组成员用量 <small>点击任意成员卡片查看月度趋势、单日占比与模型 4 档明细</small></h2>
+        <h2>👥 家庭组成员用量 <small id="memberSubHint">点击任意成员卡片查看月度趋势、单日占比与模型 4 档明细</small></h2>
       </div>
       <div class="member-grid" id="memberGrid">
         <div class="empty">请输入 ADMIN_KEY 后点击刷新</div>
@@ -157,6 +139,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=0.5.1"></script>
+  <script src="/admin/admin.js?v=0.6.0"></script>
 </body>
 </html>
