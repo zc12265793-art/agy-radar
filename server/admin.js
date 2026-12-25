@@ -134,14 +134,21 @@ function renderApiValueBanner(apiVal) {
     </div>`;
 }
 
+function toLocalDatetimeInputVal(epochSec) {
+  if (!epochSec) return '';
+  const d = new Date(Number(epochSec) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function renderPortalInviteBox(groupInfo) {
   const box = document.getElementById('portalInviteBox');
   if (!box) return;
   const code = String(groupInfo?.portal_join_code || '').trim();
-  if (!code) { box.innerHTML = ''; return; }
-  const inviteUrl = `${location.origin}/?code=${encodeURIComponent(code)}`;
+  const bStartVal = toLocalDatetimeInputVal(groupInfo?.billing_start_at || 1798110000);
+  const inviteUrl = code ? `${location.origin}/?code=${encodeURIComponent(code)}` : '';
   box.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+    ${code ? `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
       <div><strong>🌐 家庭组成员自助网页入口</strong> · 当前组注册口令：<strong style="color:#38bdf8;letter-spacing:1px;">${esc(code)}</strong></div>
       <div class="controls">
         <button class="btn xs primary" onclick="copyPortalInvite('${esc(inviteUrl)}')">📋 复制专属注册链接</button>
@@ -149,7 +156,31 @@ function renderPortalInviteBox(groupInfo) {
       </div>
     </div>
     <div class="muted" style="margin-top:5px;">成员点击此链接后，只需输入<strong>已预录的家庭组邮箱 + 自设登录密码</strong>，即可注册会员并只读查看本家庭组的额度与人民币消耗。</div>
-    <code style="margin-top:5px;">${esc(inviteUrl)}</code>`;
+    <code style="margin-top:5px;">${esc(inviteUrl)}</code>` : ''}
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;padding-top:9px;border-top:1px solid rgba(56,189,248,.2);">
+      <span class="muted">📆 本组会员计费起算时间（按组独立生效，续费或新建组可随时调整）：</span>
+      <div class="controls">
+        <input id="groupBillingStartInput" type="datetime-local" value="${esc(bStartVal)}" style="padding:5px 8px;font-size:12px;" />
+        <button class="btn xs ghost" onclick="saveGroupBillingStart()">保存起算时间</button>
+      </div>
+    </div>`;
+}
+
+async function saveGroupBillingStart() {
+  const group_id = grpInput.value.trim() || 'my-family';
+  const raw = document.getElementById('groupBillingStartInput')?.value || '';
+  if (!raw) return alert('请选择有效的日期时间');
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return alert('日期格式无效');
+  const billing_start_at = Math.floor(ms / 1000);
+  const res = await fetch('/admin/groups', {
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({ group_id, billing_start_at })
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) return alert(d.error || '保存起算时间失败');
+  alert(`已将 [${group_id}] 计费起算时间更新为 ${new Date(billing_start_at * 1000).toLocaleString()}！`);
+  loadDashboard();
 }
 
 function copyPortalInvite(urlStr) {

@@ -25,15 +25,15 @@ export function createDashboardBuilder({
         m.allowed_account_hash, m.portal_password_hash, m.portal_registered_at,
         m.last_heartbeat_at, m.last_client_version, m.last_account_mode,
         m.last_seen_account_count, m.last_account_switches_24h,
-        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS total_tokens,
+        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS total_tokens,
         COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.thinking_tokens ELSE 0 END), 0) AS thinking_tokens,
         COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.cache_read_tokens ELSE 0 END), 0) AS cache_read_tokens,
         ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS weighted_units,
         COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.request_count ELSE 0 END), 0) AS total_reqs,
         ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS units_5h,
-        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
+        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_5h,
         ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS units_7d,
-        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
+        COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_7d
       FROM members m
       LEFT JOIN usage_buckets u ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
       WHERE m.group_id = ?
@@ -72,8 +72,8 @@ export function createDashboardBuilder({
 
     const poolRows = db.prepare(`
       SELECT member_id, model,
-        SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS tok_5h,
-        SUM(input_tokens + output_tokens + thinking_tokens) AS tok_7d
+        SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + MAX(output_tokens, thinking_tokens) ELSE 0 END) AS tok_5h,
+        SUM(input_tokens + MAX(output_tokens, thinking_tokens)) AS tok_7d
       FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ? GROUP BY member_id, model
     `).all(since5h, groupId, since7d);
     const groupPoolTotals = {};

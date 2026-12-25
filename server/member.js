@@ -59,6 +59,9 @@ async function submitAuth(ev) {
 }
 
 function enterApp(member, groups) {
+  if (location.search && location.search.includes('code=')) {
+    try { history.replaceState(null, '', location.pathname); } catch {}
+  }
   document.getElementById('authView').style.display = 'none';
   document.getElementById('appView').style.display = 'block';
   currentGroupId = member?.group_id || (groups[0] && groups[0].group_id) || '';
@@ -139,6 +142,12 @@ function renderOfficialPools(familyPools) {
     const reset5 = p.reset_5h_time ? '重置 ' + new Date(p.reset_5h_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     const reset7 = p.reset_weekly_time ? '重置 ' + new Date(p.reset_weekly_time).toLocaleDateString() : '';
     const upd = p.updated_at ? '同步于 ' + new Date(p.updated_at * 1000).toLocaleTimeString() : '待同步';
+    const peerHtml = p.peer_sample_count > 0
+      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员参考中位数 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.leader_stale ? '（组长已离线 >15m，可参考此值）' : ''}</div>`
+      : '';
+    const warnHtml = p.has_unreported_drain
+      ? `<div class="pool-warn">⚠️ 该池官方已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，当前尚有未接入插件的消耗未拆分</div>`
+      : '';
     return `<div class="pool-card">
       <div class="pool-head"><span class="pool-title">${isC ? '🟠' : '💎'} ${esc(p.pool_key)} 额度池</span><span class="muted" style="font-size:11.5px;">${esc(upd)}</span></div>
       <div class="pool-split">
@@ -155,17 +164,32 @@ function renderOfficialPools(familyPools) {
           <div class="muted" style="font-size:11px;margin-top:5px;">已上报：${fmtK(p.reported_tokens_7d)} tokens</div>
         </div>
       </div>
+      ${peerHtml}
+      ${warnHtml}
     </div>`;
   }).join('');
 }
 
-async function loadMemberDashboard({ silent = false } = {}) {
+async function loadMemberDashboard({ silent = false, _retryingGroup = false } = {}) {
   const tzOffset = -new Date().getTimezoneOffset();
   const qs = `group_id=${encodeURIComponent(currentGroupId)}&tz_offset=${tzOffset}`;
   const banner = document.getElementById('syncBanner');
   try {
     const res = await fetch(`/api/member/dashboard?${qs}`);
     if (res.status === 401) { doLogout(); return; }
+    if (res.status === 403 && !_retryingGroup) {
+      // 组长在后台调组后，自动重新拉取所属家庭组并无感切换
+      const meRes = await fetch('/api/auth/me').catch(() => null);
+      const me = meRes && meRes.ok ? await meRes.json().catch(() => null) : null;
+      if (me?.authenticated && me.member?.group_id) {
+        selectedMemberId = null;
+        document.getElementById('detailPanel').style.display = 'none';
+        enterApp(me.member, me.groups || []);
+        return;
+      }
+      doLogout();
+      return;
+    }
     if (!res.ok) { if (!silent) alert('加载失败: ' + res.status); return; }
     const data = await res.json();
     lastDashData = data;

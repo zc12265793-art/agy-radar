@@ -40,7 +40,7 @@ export function createDetailBuilder({
       const ds = localDateStrFromSec(r.ts_bucket, tzOffsetMin);
       const slot = dayMap.get(ds);
       const inT = Number(r.input_tokens || 0), outT = Number(r.output_tokens || 0), thT = Number(r.thinking_tokens || 0), caT = Number(r.cache_read_tokens || 0);
-      const totT = inT + outT + thT, wu = Number(r.weighted_units || 0), rc = Number(r.request_count || 0);
+      const totT = inT + Math.max(outT, thT), wu = Number(r.weighted_units || 0), rc = Number(r.request_count || 0);
       const { usd } = computeBucketCostUsd(r);
       monthUsd += usd;
       if (slot) {
@@ -91,7 +91,7 @@ export function createDetailBuilder({
     let mDayUnits = 0, mDayTok = 0, gDayUnits = 0, gDayTok = 0, mDayUsd = 0, gDayUsd = 0;
     for (const r of dayGroupRows) {
       const wu = Number(r.weighted_units || 0);
-      const tk = Number(r.input_tokens || 0) + Number(r.output_tokens || 0) + Number(r.thinking_tokens || 0);
+      const tk = Number(r.input_tokens || 0) + Math.max(Number(r.output_tokens || 0), Number(r.thinking_tokens || 0));
       const { usd } = computeBucketCostUsd(r);
       gDayUnits += wu; gDayTok += tk; gDayUsd += usd;
       const isMe = r.member_id === memberId;
@@ -107,13 +107,13 @@ export function createDetailBuilder({
 
     let live5h = null;
     if (isToday) {
-      const liveRaw = db.prepare(`SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ?`).all(groupId, Math.max(now - 5 * 3600, billingStart)).filter(r => matchPool(r.model));
+      const liveRaw = db.prepare(`SELECT member_id, model, weighted_units, (input_tokens + MAX(output_tokens, thinking_tokens)) AS tot FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ?`).all(groupId, Math.max(now - 5 * 3600, billingStart)).filter(r => matchPool(r.model));
       let mt = 0, gt = 0, mu = 0, gu = 0;
       for (const r of liveRaw) { const t = Number(r.tot || 0), u = Number(r.weighted_units || 0); gt += t; gu += u; if (r.member_id === memberId) { mt += t; mu += u; } }
       live5h = { member_units: Number(mu.toFixed(2)), member_tokens: mt, group_units: Number(gu.toFixed(2)), group_tokens: gt, share_pct: gt > 0 ? Number((mt / gt * 100).toFixed(1)) : 0 };
     }
 
-    const weeklyRaw = db.prepare(`SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?`).all(groupId, weeklyStart, effectiveEnd).filter(r => matchPool(r.model));
+    const weeklyRaw = db.prepare(`SELECT member_id, model, weighted_units, (input_tokens + MAX(output_tokens, thinking_tokens)) AS tot FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?`).all(groupId, weeklyStart, effectiveEnd).filter(r => matchPool(r.model));
     let wmU = 0, wgU = 0, wmT = 0, wgT = 0;
     for (const r of weeklyRaw) { const t = Number(r.tot || 0), u = Number(r.weighted_units || 0); wgT += t; wgU += u; if (r.member_id === memberId) { wmT += t; wmU += u; } }
 
@@ -129,7 +129,7 @@ export function createDetailBuilder({
     for (const r of dayBuckets) {
       const tKey = normTier(r.thinking_tier);
       const inT = Number(r.input_tokens || 0), outT = Number(r.output_tokens || 0), thT = Number(r.thinking_tokens || 0), caT = Number(r.cache_read_tokens || 0);
-      const totT = inT + outT + thT, rc = Number(r.request_count || 0), wu = Number(r.weighted_units || 0);
+      const totT = inT + Math.max(outT, thT), rc = Number(r.request_count || 0), wu = Number(r.weighted_units || 0);
       const { usd } = computeBucketCostUsd(r);
       const entry = modelMap.get(r.model) || { model: r.model, total_tokens: 0, input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, weighted_units: 0, requests: 0, _usd: 0, tiers_map: {} };
       entry.total_tokens += totT; entry.input_tokens += inT; entry.output_tokens += outT; entry.thinking_tokens += thT; entry.cache_read_tokens += caT;

@@ -41,11 +41,13 @@ function indexCatalog(raw) {
     const inp = Number(v.input);
     const out = Number(v.output);
     const cac = Number(v.cache ?? 0);
+    const imgOut = Number(v.imageOutput);
     if (!Number.isFinite(inp) || !Number.isFinite(out) || inp < 0 || out < 0) continue;
     nextMap.set(String(k).toLowerCase().trim(), {
       input: inp,
       cache: Number.isFinite(cac) && cac >= 0 ? cac : 0,
       output: out,
+      imageOutput: Number.isFinite(imgOut) && imgOut > 0 ? imgOut : null,
       phases: Array.isArray(v.phases) ? v.phases : null,
       family: v.family || ''
     });
@@ -69,10 +71,12 @@ function resolvePhasedPricing(entry, atMs) {
     const fromMs = ph.from ? Date.parse(ph.from) : -Infinity;
     const untilMs = ph.until ? Date.parse(ph.until) : Infinity;
     if (t >= (Number.isFinite(fromMs) ? fromMs : -Infinity) && t < (Number.isFinite(untilMs) ? untilMs : Infinity)) {
+      const phImg = Number(ph.imageOutput);
       return {
         input: Number.isFinite(Number(ph.input)) ? Number(ph.input) : entry.input,
         cache: Number.isFinite(Number(ph.cache)) ? Number(ph.cache) : entry.cache,
-        output: Number.isFinite(Number(ph.output)) ? Number(ph.output) : entry.output
+        output: Number.isFinite(Number(ph.output)) ? Number(ph.output) : entry.output,
+        imageOutput: Number.isFinite(phImg) && phImg > 0 ? phImg : (entry.imageOutput || null)
       };
     }
   }
@@ -124,10 +128,12 @@ export function computeBucketCostUsd(bucket) {
     Math.max(0, Number(bucket.thinking_tokens || 0))
   );
 
+  const isImageGenModel = /(?:image|nano-banana)/i.test(String(bucket.model || ''));
+  const outRate = isImageGenModel && pricing.imageOutput > 0 ? pricing.imageOutput : pricing.output;
   const usd =
     (inTok / 1_000_000) * pricing.input +
     (cacheTok / 1_000_000) * pricing.cache +
-    (outTok / 1_000_000) * pricing.output;
+    (outTok / 1_000_000) * outRate;
   return { usd: Number.isFinite(usd) && usd > 0 ? usd : 0, priced: true };
 }
 

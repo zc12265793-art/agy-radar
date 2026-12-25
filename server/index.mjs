@@ -245,17 +245,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tamper_group_ts ON tamper_logs(group_id, created_at DESC);
 `);
 
-// 确保现有家庭组生效起始时间不早于最新默认起算点，并清理生效前的旧数据桶
-db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at < ?`).run(DEFAULT_BILLING_START_AT, DEFAULT_BILLING_START_AT);
-db.exec(`
-  DELETE FROM usage_buckets
-  WHERE EXISTS (
-    SELECT 1 FROM groups g
-    WHERE g.group_id = usage_buckets.group_id
-      AND g.billing_start_at IS NOT NULL
-      AND usage_buckets.ts_bucket < g.billing_start_at
-  )
-`);
+// 仅对缺失起算时间的家庭组补齐默认起算点，保留各家庭组自定义起算时间且不破坏历史桶
+db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NULL OR billing_start_at <= 0`).run(DEFAULT_BILLING_START_AT);
 
 const sha256 = (str) => crypto.createHash('sha256').update(String(str)).digest('hex');
 const PORTAL_SESSION_SECRET = sha256('agy-radar-portal-session-v1:' + ADMIN_KEY);
@@ -880,8 +871,8 @@ function buildMuseEvaluation(groupId) {
   const rows = db.prepare(`
     SELECT
       m.member_id, m.display_name, m.active, m.last_heartbeat_at,
-      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
-      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
+      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_5h,
+      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_7d
     FROM members m
     LEFT JOIN usage_buckets u ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
     WHERE m.group_id = ? AND m.active = 1
@@ -946,8 +937,8 @@ function buildMuseEvaluation(groupId) {
 
   const poolTokRows = db.prepare(`
     SELECT member_id, model,
-      SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS tok_5h,
-      SUM(input_tokens + output_tokens + thinking_tokens) AS tok_7d
+      SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + MAX(output_tokens, thinking_tokens) ELSE 0 END) AS tok_5h,
+      SUM(input_tokens + MAX(output_tokens, thinking_tokens)) AS tok_7d
     FROM usage_buckets
     WHERE group_id = ? AND ts_bucket >= ?
     GROUP BY member_id, model
@@ -1108,6 +1099,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
     ...extraHeaders
   });
   res.end(JSON.stringify(data));
@@ -1317,7 +1309,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff'
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer'
       });
       return res.end(fs.readFileSync(htmlPath, 'utf8'));
     }
@@ -1334,6 +1328,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ============ 家庭组成员网页门户：注册 / 登录 / 退出 / 改密 / 只读自助看板 ============
+    if (req.method === 'POST' && url.pathname.startsWith('/api/auth/')) {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return sendJson(res, 415, { error: 'CONTENT_TYPE_JSON_REQUIRED' });
+      }
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/auth/me') {
       const resolved = resolveMemberSessionFromReq(req);
       if (!resolved) return sendJson(res, 200, { authenticated: false });
@@ -1567,7 +1568,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff'
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer'
       });
       return res.end(fs.readFileSync(htmlPath, 'utf8'));
     }
@@ -1946,6 +1949,18 @@ const server = http.createServer(async (req, res) => {
       }
       const ts = nowSec();
       const newCode = generateJoinCode(6);
+      if (body.billing_start_at !== undefined) {
+        const bStart = Math.floor(Number(body.billing_start_at));
+        if (!Number.isFinite(bStart) || bStart < 1700000000 || bStart > ts + 365 * 86400) {
+          return sendJson(res, 400, { error: 'billing_start_at 必须为合法 Unix 秒级时间戳' });
+        }
+        db.prepare(`
+          INSERT INTO groups (group_id, name, billing_start_at, portal_join_code, created_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(group_id) DO UPDATE SET billing_start_at = excluded.billing_start_at
+        `).run(groupId, name || groupId, bStart, newCode, ts);
+        return sendJson(res, 200, { ok: true, group_id: groupId, billing_start_at: bStart });
+      }
       if (body.rotate_join_code) {
         db.prepare(`
           INSERT INTO groups (group_id, name, billing_start_at, portal_join_code, created_at)
@@ -2144,7 +2159,7 @@ const server = http.createServer(async (req, res) => {
 
       const cumRow = db.prepare(`
         SELECT
-          COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens,
+          COALESCE(SUM(input_tokens + MAX(output_tokens, thinking_tokens)), 0) AS total_tokens,
           ROUND(COALESCE(SUM(weighted_units), 0), 3) AS total_units
         FROM usage_buckets WHERE group_id = ?
       `).get(groupId);
@@ -2317,6 +2332,18 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
+// 每 6 小时自动清理超期历史告警与对账记录，并执行 WAL 截断瘦身，避免磁盘持续膨胀
+setInterval(() => {
+  try {
+    const ts = nowSec();
+    db.prepare(`DELETE FROM alerts WHERE resolved = 1 AND created_at < ?`).run(ts - 90 * 86400);
+    db.prepare(`DELETE FROM quota_checks WHERE checked_at < ?`).run(ts - 180 * 86400);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch (e) {
+    console.error('[sqlite-maint]', e?.message || e);
+  }
+}, 6 * 3600 * 1000).unref();
+
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v1.1.0 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
+  console.log(`✅ agy-radar v1.1.1 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
 });
