@@ -161,7 +161,7 @@ db.exec(`
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const TRUSTED_CLIENT_FINGERPRINTS = new Set([
-  '4d1c5b3515b7d8a95d86fd28679f1d62c527f8c376c1759db6c66bfae177be3f', // agy-family-monitor v1.4.1
+  '78177ab781bce723928b4285192111098dc30d0fbd30732b5c2eaf2313180931', // agy-family-monitor v1.4.1
   '47c2298615118959235e46c46e73644fb12921c06ba49722281f23cd398c2ca5', // agy-family-monitor v1.4.0
   ...String(process.env.EXTRA_CLIENT_FINGERPRINTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
 ]);
