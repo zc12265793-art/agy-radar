@@ -3,6 +3,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  initPricingEngine,
+  computeBucketCostUsd,
+  usdToCny,
+  roundUsd,
+  getFxInfo
+} from './pricing.mjs';
+import {
+  generateJoinCode,
+  timingSafeStrEqual,
+  hashPortalPassword,
+  verifyPortalPassword,
+  signMemberSession,
+  verifyMemberSession,
+  buildSessionCookie,
+  isSameOriginRequest
+} from './portal-auth.mjs';
+import { createDashboardBuilder } from './dashboard-service.mjs';
+import { createDetailBuilder } from './detail-service.mjs';
 
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
@@ -18,6 +37,7 @@ if (!ADMIN_KEY || ADMIN_KEY.length < 8) {
 }
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+initPricingEngine(DATA_DIR);
 const db = new DatabaseSync(path.join(DATA_DIR, 'radar.sqlite'));
 
 db.exec(`
@@ -176,16 +196,24 @@ for (const sql of [
   `ALTER TABLE groups ADD COLUMN official_weekly_reset_time TEXT`,
   `ALTER TABLE groups ADD COLUMN official_weekly_updated_at INTEGER`,
   `ALTER TABLE groups ADD COLUMN official_pools_json TEXT`,
+  `ALTER TABLE groups ADD COLUMN portal_join_code TEXT`,
   `ALTER TABLE members ADD COLUMN last_account_mode TEXT DEFAULT 'unknown'`,
   `ALTER TABLE members ADD COLUMN last_seen_account_count INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN last_account_switches_24h INTEGER DEFAULT 0`,
   `ALTER TABLE members ADD COLUMN allow_auto_claim INTEGER DEFAULT 1`,
   `ALTER TABLE members ADD COLUMN is_trusted_quota_source INTEGER DEFAULT 0`,
+  `ALTER TABLE members ADD COLUMN portal_password_hash TEXT`,
+  `ALTER TABLE members ADD COLUMN portal_registered_at INTEGER`,
+  `ALTER TABLE members ADD COLUMN portal_session_ver INTEGER DEFAULT 1`,
   `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`,
   `ALTER TABLE member_quota_snapshots ADD COLUMN reset_5h_time TEXT`,
   `ALTER TABLE member_quota_snapshots ADD COLUMN reset_weekly_time TEXT`
 ]) {
   try { db.exec(sql); } catch {}
+}
+
+for (const g of db.prepare(`SELECT group_id FROM groups WHERE portal_join_code IS NULL OR portal_join_code = ''`).all()) {
+  db.prepare(`UPDATE groups SET portal_join_code = ? WHERE group_id = ?`).run(generateJoinCode(6), g.group_id);
 }
 
 // 默认开启严格预录白名单模式，防止陌生人刷假入组申请
@@ -213,6 +241,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_qc_group_pool_ts ON quota_checks(group_id, pool_type, checked_at DESC);
   CREATE INDEX IF NOT EXISTS idx_alerts_group_res_ts ON alerts(group_id, resolved, alert_type, member_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_members_group_active ON members(group_id, active);
+  CREATE INDEX IF NOT EXISTS idx_members_account_hash ON members(allowed_account_hash);
   CREATE INDEX IF NOT EXISTS idx_tamper_group_ts ON tamper_logs(group_id, created_at DESC);
 `);
 
@@ -229,7 +258,120 @@ db.exec(`
 `);
 
 const sha256 = (str) => crypto.createHash('sha256').update(String(str)).digest('hex');
+const PORTAL_SESSION_SECRET = sha256('agy-radar-portal-session-v1:' + ADMIN_KEY);
 const nowSec = () => Math.floor(Date.now() / 1000);
+
+function ensureGroupJoinCode(groupId) {
+  const row = db.prepare(`SELECT portal_join_code FROM groups WHERE group_id = ?`).get(groupId);
+  if (row && row.portal_join_code) return row.portal_join_code;
+  const code = generateJoinCode(6);
+  db.prepare(`UPDATE groups SET portal_join_code = ? WHERE group_id = ? AND (portal_join_code IS NULL OR portal_join_code = '')`).run(code, groupId);
+  const after = db.prepare(`SELECT portal_join_code FROM groups WHERE group_id = ?`).get(groupId);
+  return after?.portal_join_code || code;
+}
+
+function getMemberGroupsByHash(accountHash) {
+  return db.prepare(`
+    SELECT m.member_id, m.group_id, m.display_name, m.portal_session_ver, m.portal_password_hash,
+           COALESCE(g.name, m.group_id) AS group_name
+    FROM members m
+    LEFT JOIN groups g ON g.group_id = m.group_id
+    WHERE m.allowed_account_hash = ? AND m.active = 1
+    ORDER BY m.created_at ASC
+  `).all(accountHash);
+}
+
+function resolveMemberSessionFromReq(req) {
+  const sess = verifyMemberSession(req.headers.cookie, PORTAL_SESSION_SECRET);
+  if (!sess) return null;
+  const member = db.prepare(`
+    SELECT m.*, COALESCE(g.name, m.group_id) AS group_name
+    FROM members m
+    LEFT JOIN groups g ON g.group_id = m.group_id
+    WHERE m.member_id = ? AND m.allowed_account_hash = ? AND m.active = 1
+  `).get(sess.member_id, sess.account_hash);
+  if (!member || !member.portal_password_hash) return null;
+  if (Number(member.portal_session_ver || 1) !== Number(sess.ver || 1)) return null;
+  const groups = getMemberGroupsByHash(sess.account_hash).map(g => ({
+    group_id: g.group_id,
+    name: g.group_name,
+    member_id: g.member_id,
+    display_name: g.display_name
+  }));
+  return { session: sess, member, groups };
+}
+
+function computeApiValueSummary(groupId, { now = nowSec(), billingStart = DEFAULT_BILLING_START_AT, tzOffsetMin = 480 } = {}) {
+  const todayStr = localDateStrFromSec(now, tzOffsetMin);
+  const todayRange = parseDateRange(todayStr, tzOffsetMin, now);
+  const todayStart = Math.max(todayRange.startSec, billingStart);
+  const since7d = Math.max(now - 168 * 3600, billingStart);
+  const queryStart = Math.min(todayStart, since7d);
+
+  const rows = db.prepare(`
+    SELECT member_id, model, ts_bucket, input_tokens, output_tokens, thinking_tokens, cache_read_tokens
+    FROM usage_buckets
+    WHERE group_id = ? AND ts_bucket >= ?
+  `).all(groupId, queryStart);
+
+  let todayUsd = 0;
+  let week7dUsd = 0;
+  let todayUnpricedBuckets = 0;
+  const todayByPoolUsd = { Gemini: 0, 'Claude & GPT': 0 };
+  const byMemberUsd = {};
+
+  for (const r of rows) {
+    const { usd, priced } = computeBucketCostUsd(r);
+    const pk = classifyModelPool(r.model);
+    const tsB = Number(r.ts_bucket || 0);
+    const inToday = tsB >= todayStart && tsB < todayRange.endSec;
+    const in7d = tsB >= since7d;
+
+    if (!byMemberUsd[r.member_id]) {
+      byMemberUsd[r.member_id] = { todayUsd: 0, week7dUsd: 0, todayByPool: { Gemini: 0, 'Claude & GPT': 0 } };
+    }
+    if (inToday) {
+      if (!priced) todayUnpricedBuckets++;
+      todayUsd += usd;
+      todayByPoolUsd[pk] = (todayByPoolUsd[pk] || 0) + usd;
+      byMemberUsd[r.member_id].todayUsd += usd;
+      byMemberUsd[r.member_id].todayByPool[pk] = (byMemberUsd[r.member_id].todayByPool[pk] || 0) + usd;
+    }
+    if (in7d) {
+      week7dUsd += usd;
+      byMemberUsd[r.member_id].week7dUsd += usd;
+    }
+  }
+
+  const byMember = {};
+  for (const [mid, v] of Object.entries(byMemberUsd)) {
+    byMember[mid] = {
+      today_usd: roundUsd(v.todayUsd),
+      today_cny: usdToCny(v.todayUsd),
+      week_7d_usd: roundUsd(v.week7dUsd),
+      week_7d_cny: usdToCny(v.week7dUsd),
+      today_by_pool: {
+        Gemini: { usd: roundUsd(v.todayByPool.Gemini || 0), cny: usdToCny(v.todayByPool.Gemini || 0) },
+        'Claude & GPT': { usd: roundUsd(v.todayByPool['Claude & GPT'] || 0), cny: usdToCny(v.todayByPool['Claude & GPT'] || 0) }
+      }
+    };
+  }
+
+  return {
+    date: todayRange.date,
+    today_usd: roundUsd(todayUsd),
+    today_cny: usdToCny(todayUsd),
+    today_by_pool: {
+      Gemini: { usd: roundUsd(todayByPoolUsd.Gemini || 0), cny: usdToCny(todayByPoolUsd.Gemini || 0) },
+      'Claude & GPT': { usd: roundUsd(todayByPoolUsd['Claude & GPT'] || 0), cny: usdToCny(todayByPoolUsd['Claude & GPT'] || 0) }
+    },
+    week_7d_usd: roundUsd(week7dUsd),
+    week_7d_cny: usdToCny(week7dUsd),
+    unpriced_buckets: todayUnpricedBuckets,
+    fx: getFxInfo(),
+    by_member: byMember
+  };
+}
 const VALID_TIERS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'light', 'heavy', 'unknown']);
 const SAFE_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,64}$/;
 
@@ -824,8 +966,11 @@ function buildMuseEvaluation(groupId) {
     memberPoolsMap[r.member_id][pk].tokens_7d += Number(r.tok_7d || 0);
   }
 
+  const apiVal = computeApiValueSummary(groupId, { now, billingStart, tzOffsetMin: 480 });
   const membersWithPools = members.map(m => ({
     ...m,
+    today_api_cny: apiVal.by_member[m.member_id]?.today_cny ?? 0,
+    today_api_usd: apiVal.by_member[m.member_id]?.today_usd ?? 0,
     pools: {
       Gemini: memberPoolsMap[m.member_id]?.Gemini || { tokens_5h: 0, tokens_7d: 0 },
       'Claude & GPT': memberPoolsMap[m.member_id]?.['Claude & GPT'] || { tokens_5h: 0, tokens_7d: 0 }
@@ -861,6 +1006,7 @@ function buildMuseEvaluation(groupId) {
   const lines = [
     `STATUS: ${reasons.length > 0 ? 'ALERT' : 'OK'}`,
     `🛰️ 家庭组 [${groupId}] 额度播报`,
+    `💰 今日全组 API 价值 (${apiVal.date})：¥${apiVal.today_cny.toFixed(2)}（约 $${apiVal.today_usd.toFixed(2)}，Gemini ¥${apiVal.today_by_pool.Gemini.cny.toFixed(2)} / Claude & GPT ¥${apiVal.today_by_pool['Claude & GPT'].cny.toFixed(2)}，汇率 ${apiVal.fx.usd_to_cny}）`,
     ...officialPoolsOut.map(p => {
       const gt = groupPoolsMap[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
       const r5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? p.remaining_pct + '%' : '待同步';
@@ -868,7 +1014,7 @@ function buildMuseEvaluation(groupId) {
       return `• ${p.pool_key} 池：5h 剩 ${r5} ｜ 周池剩 ${r7}（已上报 5h ${gt.tokens_5h.toLocaleString()} tok）`;
     }),
     ...membersWithPools.map(m =>
-      `• 成员 ${m.display_name}：5h ${m.tokens_5h.toLocaleString()} tok (Gemini ${m.pools.Gemini.tokens_5h.toLocaleString()} / Claude ${m.pools['Claude & GPT'].tokens_5h.toLocaleString()}) ｜ 7d ${m.tokens_7d.toLocaleString()} tok`
+      `• 成员 ${m.display_name}：今日 ¥${Number(m.today_api_cny || 0).toFixed(2)} ｜ 5h ${m.tokens_5h.toLocaleString()} tok (Gemini ${m.pools.Gemini.tokens_5h.toLocaleString()} / Claude ${m.pools['Claude & GPT'].tokens_5h.toLocaleString()}) ｜ 7d ${m.tokens_7d.toLocaleString()} tok`
     )
   ];
   if (reasons.length > 0) {
@@ -882,6 +1028,14 @@ function buildMuseEvaluation(groupId) {
     checked_at: now,
     status: reasons.length > 0 ? 'ALERT' : 'OK',
     should_notify: reasons.length > 0,
+    api_value_today: {
+      date: apiVal.date,
+      cny: apiVal.today_cny,
+      usd: apiVal.today_usd,
+      by_pool: apiVal.today_by_pool,
+      week_7d_cny: apiVal.week_7d_cny,
+      fx: apiVal.fx
+    },
     official_pools: officialPoolsOut,
     family_pools: {
       pool_5h: { remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, updated_at: grp.official_5h_updated_at || null, group_tokens_5h: total5h },
@@ -949,10 +1103,12 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
   }
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'X-Content-Type-Options': 'nosniff'
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders
   });
   res.end(JSON.stringify(data));
 }
@@ -1046,6 +1202,15 @@ async function trackDeviceAndDetectSharing({ member, deviceHash, seenAccountCoun
     });
   }
 }
+
+const buildDashboardPayload = createDashboardBuilder({
+  db, nowSec, getGroupBillingStartAt, classifyModelPool, getPoolEstimate,
+  computeMedian, computeApiValueSummary, getGroupRules, isStrictWhitelistMode, ensureGroupJoinCode
+});
+const buildMemberDetailPayload = createDetailBuilder({
+  db, nowSec, pad2, localDateStrFromSec, parseMonthRange, parseDateRange,
+  getGroupBillingStartAt, classifyModelPool, computeBucketCostUsd, usdToCny, roundUsd, getFxInfo
+});
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -1144,6 +1309,257 @@ const server = http.createServer(async (req, res) => {
         'X-Content-Type-Options': 'nosniff'
       });
       return res.end(fs.readFileSync(agentPath, 'utf8'));
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/member')) {
+      const htmlPath = path.join(import.meta.dirname, 'member-ui.html');
+      if (!fs.existsSync(htmlPath)) return sendJson(res, 404, { error: 'MEMBER_UI_NOT_FOUND' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(fs.readFileSync(htmlPath, 'utf8'));
+    }
+
+    if (req.method === 'GET' && url.pathname === '/member/member.js') {
+      const fpath = path.join(import.meta.dirname, 'member.js');
+      if (!fs.existsSync(fpath)) return sendJson(res, 404, { error: 'ASSET_NOT_FOUND' });
+      res.writeHead(200, {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(fs.readFileSync(fpath, 'utf8'));
+    }
+
+    // ============ 家庭组成员网页门户：注册 / 登录 / 退出 / 改密 / 只读自助看板 ============
+    if (req.method === 'GET' && url.pathname === '/api/auth/me') {
+      const resolved = resolveMemberSessionFromReq(req);
+      if (!resolved) return sendJson(res, 200, { authenticated: false });
+      return sendJson(res, 200, {
+        authenticated: true,
+        member: {
+          member_id: resolved.member.member_id,
+          display_name: resolved.member.display_name,
+          group_id: resolved.member.group_id,
+          group_name: resolved.member.group_name
+        },
+        groups: resolved.groups
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auth/register') {
+      if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'CROSS_ORIGIN_FORBIDDEN' });
+      const ip = resolveClientIp(req);
+      if (!checkRateLimit(`reg_ip:${ip}`, 15, 60_000)) return sendJson(res, 429, { error: '请求过于频繁，请 1 分钟后再试' });
+
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const joinCode = String(body.join_code || '').trim().toUpperCase();
+
+      if (!/^[a-z0-9._+-]{1,64}@[a-z0-9.-]{1,128}\.[a-z]{2,32}$/.test(email)) {
+        return sendJson(res, 400, { error: '请输入合法的家庭组 Google 邮箱' });
+      }
+      if (password.length < 6 || password.length > 128) {
+        return sendJson(res, 400, { error: '登录密码长度需在 6 ~ 128 位之间' });
+      }
+      if (!joinCode || joinCode.length < 4 || joinCode.length > 16) {
+        return sendJson(res, 400, { error: '请填写组长提供的 6 位家庭组注册口令' });
+      }
+
+      const accountHash = sha256(email);
+      if (!checkRateLimit(`reg_acc:${accountHash}`, 8, 300_000)) {
+        return sendJson(res, 429, { error: '该邮箱尝试次数过多，请 5 分钟后再试' });
+      }
+
+      const candidates = db.prepare(`
+        SELECT m.*, COALESCE(g.name, m.group_id) AS group_name, g.portal_join_code
+        FROM members m
+        LEFT JOIN groups g ON g.group_id = m.group_id
+        WHERE m.allowed_account_hash = ? AND m.active = 1
+        ORDER BY m.created_at ASC
+      `).all(accountHash);
+
+      if (!candidates.length) {
+        return sendJson(res, 403, { error: '该邮箱不在任何已启用的家庭组白名单中，请联系组长先在后台预录' });
+      }
+
+      // 校验口令是否命中该邮箱所属任一家庭组的 portal_join_code
+      const matched = candidates.find(c => {
+        const expectedCode = String(c.portal_join_code || ensureGroupJoinCode(c.group_id)).toUpperCase();
+        return timingSafeStrEqual(joinCode, expectedCode);
+      });
+      if (!matched) {
+        return sendJson(res, 403, { error: '家庭组注册口令不正确，请向组长核对口令或直接使用组长发来的专属链接' });
+      }
+
+      if (candidates.some(c => Boolean(c.portal_password_hash))) {
+        return sendJson(res, 409, { error: '该家庭组邮箱已注册过网页密码，请直接切换「登录」；若忘记密码请联系组长在后台重置' });
+      }
+
+      const pwdHash = hashPortalPassword(password);
+      const ts = nowSec();
+      db.prepare(`
+        UPDATE members
+        SET portal_password_hash = ?, portal_registered_at = ?, portal_session_ver = COALESCE(portal_session_ver, 1)
+        WHERE allowed_account_hash = ? AND active = 1
+      `).run(pwdHash, ts, accountHash);
+
+      const sessionVer = Number(matched.portal_session_ver || 1);
+      const sessTok = signMemberSession({
+        member_id: matched.member_id,
+        account_hash: accountHash,
+        group_id: matched.group_id,
+        ver: sessionVer
+      }, PORTAL_SESSION_SECRET);
+
+      const groups = getMemberGroupsByHash(accountHash).map(g => ({
+        group_id: g.group_id, name: g.group_name, member_id: g.member_id, display_name: g.display_name
+      }));
+      return sendJson(res, 201, {
+        ok: true,
+        member: {
+          member_id: matched.member_id,
+          display_name: matched.display_name,
+          group_id: matched.group_id,
+          group_name: matched.group_name
+        },
+        groups
+      }, { 'Set-Cookie': buildSessionCookie(sessTok, req, false) });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auth/login') {
+      if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'CROSS_ORIGIN_FORBIDDEN' });
+      const ip = resolveClientIp(req);
+      if (!checkRateLimit(`login_ip:${ip}`, 20, 60_000)) return sendJson(res, 429, { error: '登录尝试过于频繁，请 1 分钟后再试' });
+
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (!email || !password) return sendJson(res, 400, { error: '请输入邮箱与密码' });
+
+      const accountHash = sha256(email);
+      if (!checkRateLimit(`login_acc:${accountHash}`, 10, 300_000)) {
+        return sendJson(res, 429, { error: '密码错误次数过多，请 5 分钟后再试' });
+      }
+
+      const candidates = db.prepare(`
+        SELECT m.*, COALESCE(g.name, m.group_id) AS group_name
+        FROM members m
+        LEFT JOIN groups g ON g.group_id = m.group_id
+        WHERE m.allowed_account_hash = ? AND m.active = 1
+        ORDER BY m.created_at ASC
+      `).all(accountHash);
+
+      if (!candidates.length) {
+        return sendJson(res, 401, { error: '邮箱未加入家庭组或密码错误' });
+      }
+      const regMember = candidates.find(c => Boolean(c.portal_password_hash));
+      if (!regMember) {
+        return sendJson(res, 403, {
+          error: '该邮箱尚未完成首次注册，请先切换到「首次注册」并输入家庭组口令设置密码',
+          code: 'NOT_REGISTERED_YET'
+        });
+      }
+      if (!verifyPortalPassword(password, regMember.portal_password_hash)) {
+        return sendJson(res, 401, { error: '邮箱或密码错误' });
+      }
+
+      const sessTok = signMemberSession({
+        member_id: regMember.member_id,
+        account_hash: accountHash,
+        group_id: regMember.group_id,
+        ver: Number(regMember.portal_session_ver || 1)
+      }, PORTAL_SESSION_SECRET);
+
+      const groups = candidates.map(g => ({
+        group_id: g.group_id, name: g.group_name, member_id: g.member_id, display_name: g.display_name
+      }));
+      return sendJson(res, 200, {
+        ok: true,
+        member: {
+          member_id: regMember.member_id,
+          display_name: regMember.display_name,
+          group_id: regMember.group_id,
+          group_name: regMember.group_name
+        },
+        groups
+      }, { 'Set-Cookie': buildSessionCookie(sessTok, req, false) });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auth/logout') {
+      if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'CROSS_ORIGIN_FORBIDDEN' });
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildSessionCookie('', req, true) });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auth/change-password') {
+      if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'CROSS_ORIGIN_FORBIDDEN' });
+      const resolved = resolveMemberSessionFromReq(req);
+      if (!resolved) return sendJson(res, 401, { error: '请先登录' });
+      const body = await readBody(req);
+      const oldPwd = String(body.old_password || '');
+      const newPwd = String(body.new_password || '');
+      if (newPwd.length < 6 || newPwd.length > 128) {
+        return sendJson(res, 400, { error: '新密码长度需在 6 ~ 128 位之间' });
+      }
+      if (!verifyPortalPassword(oldPwd, resolved.member.portal_password_hash)) {
+        return sendJson(res, 401, { error: '原密码不正确' });
+      }
+      const nextVer = Number(resolved.member.portal_session_ver || 1) + 1;
+      const nextHash = hashPortalPassword(newPwd);
+      db.prepare(`
+        UPDATE members SET portal_password_hash = ?, portal_session_ver = ?
+        WHERE allowed_account_hash = ? AND active = 1
+      `).run(nextHash, nextVer, resolved.session.account_hash);
+      const sessTok = signMemberSession({
+        member_id: resolved.member.member_id,
+        account_hash: resolved.session.account_hash,
+        group_id: resolved.member.group_id,
+        ver: nextVer
+      }, PORTAL_SESSION_SECRET);
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildSessionCookie(sessTok, req, false) });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/member/dashboard') {
+      const resolved = resolveMemberSessionFromReq(req);
+      if (!resolved) return sendJson(res, 401, { error: 'MEMBER_UNAUTHORIZED' });
+      const reqGroupId = sanitizeIdent(url.searchParams.get('group_id'), resolved.member.group_id);
+      const allowedGroup = resolved.groups.find(g => g.group_id === reqGroupId);
+      if (!allowedGroup) return sendJson(res, 403, { error: 'GROUP_ACCESS_DENIED' });
+      const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
+      const payload = buildDashboardPayload({
+        groupId: allowedGroup.group_id,
+        hours: 168,
+        tzOffsetMin,
+        isAdmin: false,
+        viewerMemberId: allowedGroup.member_id,
+        viewerGroups: resolved.groups
+      });
+      return sendJson(res, 200, payload);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/member/member-detail') {
+      const resolved = resolveMemberSessionFromReq(req);
+      if (!resolved) return sendJson(res, 401, { error: 'MEMBER_UNAUTHORIZED' });
+      const reqGroupId = sanitizeIdent(url.searchParams.get('group_id'), resolved.member.group_id);
+      const allowedGroup = resolved.groups.find(g => g.group_id === reqGroupId);
+      if (!allowedGroup) return sendJson(res, 403, { error: 'GROUP_ACCESS_DENIED' });
+      const memberId = String(url.searchParams.get('member_id') || allowedGroup.member_id).trim();
+      const target = db.prepare(`SELECT member_id FROM members WHERE group_id = ? AND member_id = ? AND active = 1`).get(allowedGroup.group_id, memberId);
+      if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+      const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
+      const detail = buildMemberDetailPayload({
+        groupId: allowedGroup.group_id,
+        memberId,
+        month: url.searchParams.get('month'),
+        date: url.searchParams.get('date'),
+        pool: url.searchParams.get('pool'),
+        tzOffsetMin
+      });
+      if (!detail) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+      return sendJson(res, 200, detail);
     }
 
     if (req.method === 'GET' && url.pathname === '/admin') {
@@ -1529,12 +1945,23 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: '家庭组 ID 仅支持字母、数字、短横线、下划线（如 family-2）' });
       }
       const ts = nowSec();
+      const newCode = generateJoinCode(6);
+      if (body.rotate_join_code) {
+        db.prepare(`
+          INSERT INTO groups (group_id, name, billing_start_at, portal_join_code, created_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(group_id) DO UPDATE SET portal_join_code = excluded.portal_join_code
+        `).run(groupId, name || groupId, DEFAULT_BILLING_START_AT, newCode, ts);
+        return sendJson(res, 200, { ok: true, group_id: groupId, portal_join_code: newCode });
+      }
       db.prepare(`
-        INSERT INTO groups (group_id, name, billing_start_at, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(group_id) DO UPDATE SET name = excluded.name
-      `).run(groupId, name || groupId, DEFAULT_BILLING_START_AT, ts);
-      return sendJson(res, 201, { ok: true, group_id: groupId, name: name || groupId });
+        INSERT INTO groups (group_id, name, billing_start_at, portal_join_code, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(group_id) DO UPDATE SET
+          name = excluded.name,
+          portal_join_code = COALESCE(NULLIF(groups.portal_join_code, ''), excluded.portal_join_code)
+      `).run(groupId, name || groupId, DEFAULT_BILLING_START_AT, newCode, ts);
+      return sendJson(res, 201, { ok: true, group_id: groupId, name: name || groupId, portal_join_code: ensureGroupJoinCode(groupId) });
     }
 
     if (req.method === 'POST' && url.pathname === '/admin/enrollments/approve') {
@@ -1656,6 +2083,16 @@ const server = http.createServer(async (req, res) => {
       const target = db.prepare(`SELECT * FROM members WHERE member_id = ?`).get(memberId);
       if (!target) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
 
+      if (body.reset_portal_password) {
+        db.prepare(`
+          UPDATE members
+          SET portal_password_hash = NULL, portal_registered_at = NULL,
+              portal_session_ver = COALESCE(portal_session_ver, 1) + 1
+          WHERE member_id = ? OR allowed_account_hash = ?
+        `).run(memberId, target.allowed_account_hash);
+        return sendJson(res, 200, { ok: true, member_id: memberId, portal_reset: true });
+      }
+
       if (body.toggle_quota_trust) {
         const nextTrust = Number(target.is_trusted_quota_source || 0) === 1 ? 0 : 1;
         db.prepare(`UPDATE members SET is_trusted_quota_source = ? WHERE member_id = ?`).run(nextTrust, memberId);
@@ -1680,7 +2117,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const nextActive = target.active === 1 ? 0 : 1;
-      db.prepare(`UPDATE members SET active = ? WHERE member_id = ?`).run(nextActive, memberId);
+      db.prepare(`UPDATE members SET active = ?, portal_session_ver = COALESCE(portal_session_ver, 1) + 1 WHERE member_id = ?`).run(nextActive, memberId);
       return sendJson(res, 200, { ok: true, member_id: memberId, active: nextActive });
     }
 
@@ -1821,665 +2258,25 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/admin/dashboard') {
       const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
       const hours = Math.max(1, Math.min(87600, Number(url.searchParams.get('hours') || 168)));
-      const now = nowSec();
-      const billingStart = getGroupBillingStartAt(groupId);
-      const since = Math.max(now - hours * 3600, billingStart);
-      const since5h = Math.max(now - 5 * 3600, billingStart);
-      const since7d = Math.max(now - 168 * 3600, billingStart);
-      const since24h = now - 24 * 3600;
-
-      const groupInfo = db.prepare(`SELECT * FROM groups WHERE group_id = ?`).get(groupId) || null;
-
-      const rawLeaderboard = db.prepare(`
-        SELECT
-          m.member_id,
-          m.display_name,
-          m.active,
-          m.allow_auto_claim,
-          m.is_trusted_quota_source,
-          m.allowed_account_hash,
-          m.last_heartbeat_at,
-          m.last_client_version,
-          m.last_account_mode,
-          m.last_seen_account_count,
-          m.last_account_switches_24h,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS total_tokens,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.thinking_tokens ELSE 0 END), 0) AS thinking_tokens,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.cache_read_tokens ELSE 0 END), 0) AS cache_read_tokens,
-          ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS weighted_units,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'xhigh' THEN u.request_count ELSE 0 END), 0) AS xhigh_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('high', 'heavy') THEN u.request_count ELSE 0 END), 0) AS high_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier = 'medium' THEN u.request_count ELSE 0 END), 0) AS medium_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('low', 'light') THEN u.request_count ELSE 0 END), 0) AS low_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? AND u.thinking_tier IN ('none', 'unknown') THEN u.request_count ELSE 0 END), 0) AS none_reqs,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.request_count ELSE 0 END), 0) AS total_reqs,
-          ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS units_5h,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_5h,
-          ROUND(COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.weighted_units ELSE 0 END), 0), 2) AS units_7d,
-          COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + u.output_tokens + u.thinking_tokens ELSE 0 END), 0) AS tokens_7d
-        FROM members m
-        LEFT JOIN usage_buckets u
-          ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
-        WHERE m.group_id = ?
-        GROUP BY m.member_id
-        ORDER BY m.active DESC, units_7d DESC, units_5h DESC, total_tokens DESC
-      `).all(
-        since, since, since, since, since, since, since, since, since, since,
-        since5h, since5h, since7d, since7d,
-        Math.min(since, since7d), groupId
-      );
-
-      const devCountMap = new Map();
-      for (const r of db.prepare(`
-        SELECT member_id, COUNT(DISTINCT device_hash) AS cnt
-        FROM member_devices
-        WHERE group_id = ? AND last_seen_at >= ?
-        GROUP BY member_id
-      `).all(groupId, since24h)) {
-        devCountMap.set(r.member_id, Number(r.cnt || 0));
-      }
-
-      const sharedHostMap = new Map();
-      for (const r of db.prepare(`
-        SELECT md.member_id, COUNT(DISTINCT md2.member_id) AS peers
-        FROM member_devices md
-        JOIN member_devices md2
-          ON md.group_id = md2.group_id AND md.device_hash = md2.device_hash
-          AND md.member_id != md2.member_id AND md2.last_seen_at >= ?
-        WHERE md.group_id = ? AND md.last_seen_at >= ?
-        GROUP BY md.member_id
-      `).all(since7d, groupId, since7d)) {
-        sharedHostMap.set(r.member_id, Number(r.peers || 0));
-      }
-
-      const totalUnits5h = rawLeaderboard.reduce((s, m) => s + Number(m.units_5h || 0), 0);
-      const totalTokens5h = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_5h || 0), 0);
-      const totalUnits7d = rawLeaderboard.reduce((s, m) => s + Number(m.units_7d || 0), 0);
-      const totalTokens7d = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_7d || 0), 0);
-      const totalUnitsWin = rawLeaderboard.reduce((s, m) => s + Number(m.weighted_units || 0), 0);
-      const totalTokensWin = rawLeaderboard.reduce((s, m) => s + Number(m.total_tokens || 0), 0);
-
-      const quotaHistory = db.prepare(`
-        SELECT * FROM quota_checks WHERE group_id = ? ORDER BY checked_at DESC LIMIT 10
-      `).all(groupId);
-
-      const latestWeekly = quotaHistory.find(q => q.pool_type === 'weekly') || null;
-      const latest5h = quotaHistory.find(q => q.pool_type === '5h') || null;
-
-      const cumUnitsRow = db.prepare(`
-        SELECT ROUND(COALESCE(SUM(weighted_units), 0), 3) AS total_units FROM usage_buckets WHERE group_id = ?
-      `).get(groupId);
-      const cumUnitsAll = Number(cumUnitsRow.total_units || 0);
-
-      const est5h = getPoolEstimate(groupId, '5h', latest5h, cumUnitsAll);
-      const estWeekly = getPoolEstimate(groupId, 'weekly', latestWeekly, cumUnitsAll);
-
-      // 优先使用插件从反重力 Language Server 自动同步上来的官方真实剩余 %
-      if (groupInfo && groupInfo.official_5h_remaining_pct !== null && groupInfo.official_5h_remaining_pct !== undefined) {
-        const pluginTs = Number(groupInfo.official_5h_updated_at || 0);
-        if (!est5h.checked_at || pluginTs >= est5h.checked_at) {
-          const rem = Number(groupInfo.official_5h_remaining_pct);
-          est5h.remaining_pct = rem;
-          est5h.estimated_remaining_pct = rem;
-          est5h.used_pct = Number((100 - rem).toFixed(1));
-          est5h.checked_at = pluginTs;
-          est5h.reset_time = groupInfo.official_5h_reset_time || null;
-          est5h.source = 'plugin_live';
-        }
-      }
-      if (groupInfo && groupInfo.official_weekly_remaining_pct !== null && groupInfo.official_weekly_remaining_pct !== undefined) {
-        const pluginTs = Number(groupInfo.official_weekly_updated_at || 0);
-        if (!estWeekly.checked_at || pluginTs >= estWeekly.checked_at) {
-          const rem = Number(groupInfo.official_weekly_remaining_pct);
-          estWeekly.remaining_pct = rem;
-          estWeekly.estimated_remaining_pct = rem;
-          estWeekly.used_pct = Number((100 - rem).toFixed(1));
-          estWeekly.checked_at = pluginTs;
-          estWeekly.reset_time = groupInfo.official_weekly_reset_time || null;
-          estWeekly.source = 'plugin_live';
-        }
-      }
-
-      let officialPools = [];
-      if (groupInfo && groupInfo.official_pools_json) {
-        try { officialPools = JSON.parse(groupInfo.official_pools_json); } catch {}
-      }
-      if (!officialPools.length) {
-        officialPools = [{
-          pool_key: 'Gemini',
-          remaining_pct: est5h.remaining_pct,
-          reset_time: est5h.reset_time || null,
-          weekly_remaining_pct: estWeekly.remaining_pct,
-          weekly_reset_time: estWeekly.reset_time || null
-        }];
-      }
-
-      // 按模型归属分别统计每个成员在各额度池（Gemini / Claude & GPT）的 5h 与 7d 真实 Tokens
-      const poolBucketRows = db.prepare(`
-        SELECT member_id, model,
-          SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + output_tokens + thinking_tokens ELSE 0 END) AS tok_5h,
-          SUM(input_tokens + output_tokens + thinking_tokens) AS tok_7d
-        FROM usage_buckets
-        WHERE group_id = ? AND ts_bucket >= ?
-        GROUP BY member_id, model
-      `).all(since5h, groupId, since7d);
-
-      const groupPoolTotals = {};
-      const memberPoolTotals = {};
-      for (const p of officialPools) {
-        groupPoolTotals[p.pool_key] = { tokens_5h: 0, tokens_7d: 0 };
-      }
-      for (const r of poolBucketRows) {
-        const pk = classifyModelPool(r.model);
-        if (!groupPoolTotals[pk]) groupPoolTotals[pk] = { tokens_5h: 0, tokens_7d: 0 };
-        const t5 = Number(r.tok_5h || 0);
-        const t7 = Number(r.tok_7d || 0);
-        groupPoolTotals[pk].tokens_5h += t5;
-        groupPoolTotals[pk].tokens_7d += t7;
-        if (!memberPoolTotals[r.member_id]) memberPoolTotals[r.member_id] = {};
-        if (!memberPoolTotals[r.member_id][pk]) memberPoolTotals[r.member_id][pk] = { tokens_5h: 0, tokens_7d: 0 };
-        memberPoolTotals[r.member_id][pk].tokens_5h += t5;
-        memberPoolTotals[r.member_id][pk].tokens_7d += t7;
-      }
-
-      // 查询近 30 分钟内普通成员上报的官方余量快照（补齐 group_id 联合匹配防止调组串算）
-      const peerSnapRows = db.prepare(`
-        SELECT s.pool_key, s.remaining_5h_pct, s.remaining_weekly_pct, s.reported_at, m.display_name, m.is_trusted_quota_source
-        FROM member_quota_snapshots s
-        JOIN members m ON m.member_id = s.member_id AND m.group_id = s.group_id
-        WHERE s.group_id = ? AND s.reported_at >= ? AND m.active = 1
-      `).all(groupId, now - 1800);
-
-      const enrichedOfficialPools = officialPools.map(p => {
-        const tot = groupPoolTotals[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
-        const rem5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? Number(p.remaining_pct) : null;
-        const rem7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? Number(p.weekly_remaining_pct) : null;
-        const used5 = rem5 !== null ? Number((100 - rem5).toFixed(1)) : null;
-        const used7 = rem7 !== null ? Number((100 - rem7).toFixed(1)) : null;
-
-        const nonLeaderSnaps = peerSnapRows.filter(r => r.pool_key === p.pool_key && Number(r.is_trusted_quota_source || 0) === 0);
-        const peerRef5h = computeMedian(nonLeaderSnaps.map(r => r.remaining_5h_pct !== null ? Number(r.remaining_5h_pct) : NaN));
-        const peerRef7d = computeMedian(nonLeaderSnaps.map(r => r.remaining_weekly_pct !== null ? Number(r.remaining_weekly_pct) : NaN));
-        const leaderUpdatedAt = groupInfo?.official_5h_updated_at || est5h.checked_at || null;
-        const leaderStale = !leaderUpdatedAt || (now - Number(leaderUpdatedAt)) > 900;
-
-        return {
-          pool_key: p.pool_key,
-          remaining_5h_pct: rem5,
-          used_5h_pct: used5,
-          reset_5h_time: p.reset_time || null,
-          remaining_weekly_pct: rem7,
-          used_weekly_pct: used7,
-          reset_weekly_time: p.weekly_reset_time || null,
-          reported_tokens_5h: tot.tokens_5h,
-          reported_tokens_7d: tot.tokens_7d,
-          has_unreported_drain: Boolean((used5 !== null && used5 >= 3 && tot.tokens_5h === 0) || (used7 !== null && used7 >= 3 && tot.tokens_7d === 0)),
-          updated_at: leaderUpdatedAt,
-          leader_stale: leaderStale,
-          peer_sample_count: nonLeaderSnaps.length,
-          peer_ref_5h_pct: peerRef5h,
-          peer_ref_weekly_pct: peerRef7d
-        };
-      });
-
-      const activeReportedMemberCount = rawLeaderboard.filter(m => m.active && m.last_heartbeat_at).length;
-
-      const tamperCriticalMap = new Map();
-      const tamperWarnMap = new Map();
-      for (const r of db.prepare(`
-        SELECT member_id,
-          SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS crit_cnt,
-          SUM(CASE WHEN severity != 'critical' THEN 1 ELSE 0 END) AS warn_cnt
-        FROM tamper_logs
-        WHERE group_id = ? AND created_at >= ?
-        GROUP BY member_id
-      `).all(groupId, since7d)) {
-        tamperCriticalMap.set(r.member_id, Number(r.crit_cnt || 0));
-        tamperWarnMap.set(r.member_id, Number(r.warn_cnt || 0));
-      }
-
-      const leaderboard = rawLeaderboard.map(m => {
-        const share5h = totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0;
-        const share7d = totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0;
-        const shareWin = totalTokensWin > 0 ? Number((Number(m.total_tokens || 0) / totalTokensWin * 100).toFixed(1)) : 0;
-
-        const poolsUsage = {};
-        for (const ep of enrichedOfficialPools) {
-          const pk = ep.pool_key;
-          const mt = (memberPoolTotals[m.member_id] && memberPoolTotals[m.member_id][pk]) || { tokens_5h: 0, tokens_7d: 0 };
-          const gt = groupPoolTotals[pk] || { tokens_5h: 0, tokens_7d: 0 };
-          const pShare5 = gt.tokens_5h > 0 ? Number((mt.tokens_5h / gt.tokens_5h * 100).toFixed(1)) : 0;
-          const pShare7 = gt.tokens_7d > 0 ? Number((mt.tokens_7d / gt.tokens_7d * 100).toFixed(1)) : 0;
-          poolsUsage[pk] = {
-            tokens_5h: mt.tokens_5h,
-            share_5h_pct: pShare5,
-            est_pool_5h_used_pct: (ep.used_5h_pct !== null && mt.tokens_5h > 0) ? Number((ep.used_5h_pct * pShare5 / 100).toFixed(1)) : 0,
-            tokens_7d: mt.tokens_7d,
-            share_7d_pct: pShare7,
-            est_pool_7d_used_pct: (ep.used_weekly_pct !== null && mt.tokens_7d > 0) ? Number((ep.used_weekly_pct * pShare7 / 100).toFixed(1)) : 0
-          };
-        }
-
-        return {
-          ...m,
-          allowed_account_hash: undefined,
-          account_hash_prefix: m.allowed_account_hash ? String(m.allowed_account_hash).slice(0, 8) : '',
-          share_5h_pct: share5h,
-          share_7d_pct: share7d,
-          share_window_pct: shareWin,
-          est_official_5h_used_pct: est5h.used_pct !== null ? Number((est5h.used_pct * share5h / 100).toFixed(1)) : null,
-          est_official_7d_used_pct: estWeekly.used_pct !== null ? Number((estWeekly.used_pct * share7d / 100).toFixed(1)) : null,
-          pools_usage: poolsUsage,
-          active_devices_24h: devCountMap.get(m.member_id) || 0,
-          shared_host_peers: sharedHostMap.get(m.member_id) || 0,
-          tamper_count_7d: tamperCriticalMap.get(m.member_id) || 0,
-          warn_count_7d: tamperWarnMap.get(m.member_id) || 0
-        };
-      });
-
-      const byModelAndTier = db.prepare(`
-        SELECT
-          m.display_name,
-          u.model,
-          CASE u.thinking_tier
-            WHEN 'light' THEN 'low'
-            WHEN 'heavy' THEN 'high'
-            ELSE u.thinking_tier
-          END AS thinking_tier,
-          SUM(u.request_count) AS requests,
-          SUM(u.input_tokens) AS input_tokens,
-          SUM(u.output_tokens) AS output_tokens,
-          SUM(u.thinking_tokens) AS thinking_tokens,
-          SUM(u.cache_read_tokens) AS cache_read_tokens,
-          ROUND(SUM(u.weighted_units), 2) AS weighted_units
-        FROM usage_buckets u
-        JOIN members m ON m.member_id = u.member_id
-        WHERE u.group_id = ? AND u.ts_bucket >= ?
-        GROUP BY m.member_id, u.model, thinking_tier
-        ORDER BY SUM(u.weighted_units) DESC
-      `).all(groupId, since);
-
-      const activeAlerts = db.prepare(`
-        SELECT * FROM alerts WHERE group_id = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 50
-      `).all(groupId);
-
-      const allGroups = db.prepare(`
-        SELECT g.group_id, g.name, g.billing_start_at,
-          (SELECT COUNT(*) FROM members m WHERE m.group_id = g.group_id AND m.active = 1) AS active_members
-        FROM groups g
-        ORDER BY g.created_at ASC
-      `).all();
-      const pendingEnrollments = db.prepare(`
-        SELECT id, account_hash, masked_email, device_hash, client_version, first_seen_at, last_seen_at
-        FROM pending_enrollments
-        ORDER BY last_seen_at DESC LIMIT 50
-      `).all().map(e => ({
-        ...e,
-        account_hash_prefix: e.account_hash.slice(0, 8)
-      }));
-
-      const tamperLogs = db.prepare(`
-        SELECT * FROM tamper_logs WHERE group_id = ? ORDER BY created_at DESC LIMIT 50
-      `).all(groupId);
-
-      return sendJson(res, 200, {
-        group_id: groupId,
-        window_hours: hours,
-        strict_whitelist_mode: isStrictWhitelistMode(),
-        group_info: groupInfo,
-        all_groups: allGroups,
-        pending_enrollments: pendingEnrollments,
-        tamper_logs: tamperLogs,
-        rules: getGroupRules(groupId),
-        family_pools: {
-          active_reported_members: activeReportedMemberCount,
-          pool_5h: {
-            ...est5h,
-            group_units_5h: Number(totalUnits5h.toFixed(2)),
-            group_tokens_5h: totalTokens5h
-          },
-          pool_weekly: {
-            ...estWeekly,
-            group_units_7d: Number(totalUnits7d.toFixed(2)),
-            group_tokens_7d: totalTokens7d
-          },
-          official_pools: enrichedOfficialPools
-        },
-        pool_summary: {
-          total_units_5h: Number(totalUnits5h.toFixed(2)),
-          total_tokens_5h: totalTokens5h,
-          total_units_7d: Number(totalUnits7d.toFixed(2)),
-          total_tokens_7d: totalTokens7d,
-          total_units_window: Number(totalUnitsWin.toFixed(2)),
-          total_tokens_window: totalTokensWin
-        },
-        reconciliation: {
-          latest_weekly: latestWeekly,
-          latest_5h: latest5h,
-          history: quotaHistory
-        },
-        leaderboard,
-        breakdown: byModelAndTier,
-        alerts: activeAlerts
-      });
+      const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
+      return sendJson(res, 200, buildDashboardPayload({ groupId, hours, tzOffsetMin, isAdmin: true }));
     }
 
     if (req.method === 'GET' && url.pathname === '/admin/member-detail') {
       const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
       const memberId = String(url.searchParams.get('member_id') || '').trim();
       if (!memberId) return sendJson(res, 400, { error: 'member_id 必填' });
-
-      const member = db.prepare(`SELECT * FROM members WHERE group_id = ? AND member_id = ?`).get(groupId, memberId);
-      if (!member) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
-
-      const now = nowSec();
-      const billingStart = getGroupBillingStartAt(groupId);
-      const poolFilterRaw = String(url.searchParams.get('pool') || 'all').trim();
-      const poolFilter = (poolFilterRaw === 'Gemini' || poolFilterRaw === 'Claude & GPT') ? poolFilterRaw : 'all';
-      const matchPool = (modelName) => poolFilter === 'all' || classifyModelPool(modelName) === poolFilter;
       const tzOffsetMin = Math.max(-720, Math.min(840, Number(url.searchParams.get('tz_offset') ?? 480) || 480));
-      const monthRange = parseMonthRange(url.searchParams.get('month'), tzOffsetMin, now);
-
-      // 1. Monthly overview & daily series for this member (clamped by billingStart & optional pool filter)
-      const monthRows = db.prepare(`
-        SELECT ts_bucket, model, input_tokens, output_tokens, thinking_tokens, cache_read_tokens, weighted_units, request_count
-        FROM usage_buckets
-        WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, memberId, Math.max(monthRange.startSec, billingStart), monthRange.endSec)
-        .filter(r => matchPool(r.model));
-
-      const dayMap = new Map();
-      for (let d = 1; d <= monthRange.daysInMonth; d++) {
-        const key = `${monthRange.year}-${pad2(monthRange.monthNum)}-${pad2(d)}`;
-        dayMap.set(key, {
-          date: key,
-          day: d,
-          input_tokens: 0,
-          output_tokens: 0,
-          thinking_tokens: 0,
-          cache_read_tokens: 0,
-          total_tokens: 0,
-          weighted_units: 0,
-          request_count: 0
-        });
-      }
-
-      const monthSummary = {
-        input_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        cache_read_tokens: 0,
-        total_tokens: 0,
-        weighted_units: 0,
-        request_count: 0,
-        active_days: 0
-      };
-
-      for (const r of monthRows) {
-        const ds = localDateStrFromSec(r.ts_bucket, tzOffsetMin);
-        const slot = dayMap.get(ds);
-        const inT = Number(r.input_tokens || 0);
-        const outT = Number(r.output_tokens || 0);
-        const thT = Number(r.thinking_tokens || 0);
-        const caT = Number(r.cache_read_tokens || 0);
-        const totT = inT + outT + thT;
-        const wu = Number(r.weighted_units || 0);
-        const rc = Number(r.request_count || 0);
-        if (slot) {
-          slot.input_tokens += inT;
-          slot.output_tokens += outT;
-          slot.thinking_tokens += thT;
-          slot.cache_read_tokens += caT;
-          slot.total_tokens += totT;
-          slot.weighted_units = Number((slot.weighted_units + wu).toFixed(2));
-          slot.request_count += rc;
-        }
-        monthSummary.input_tokens += inT;
-        monthSummary.output_tokens += outT;
-        monthSummary.thinking_tokens += thT;
-        monthSummary.cache_read_tokens += caT;
-        monthSummary.total_tokens += totT;
-        monthSummary.weighted_units = Number((monthSummary.weighted_units + wu).toFixed(2));
-        monthSummary.request_count += rc;
-      }
-
-      const days = [...dayMap.values()];
-      monthSummary.active_days = days.filter(d => d.total_tokens > 0).length;
-
-      // Determine selected date: requested date, else latest active day in month, else today if in month else 1st
-      const todayStr = localDateStrFromSec(now, tzOffsetMin);
-      let reqDate = url.searchParams.get('date');
-      if (!reqDate || !reqDate.startsWith(monthRange.month + '-')) {
-        const activeDays = days.filter(d => d.total_tokens > 0);
-        if (activeDays.length > 0) {
-          reqDate = activeDays[activeDays.length - 1].date;
-        } else if (todayStr.startsWith(monthRange.month + '-')) {
-          reqDate = todayStr;
-        } else {
-          reqDate = `${monthRange.month}-01`;
-        }
-      }
-      const dateRange = parseDateRange(reqDate, tzOffsetMin, now);
-
-      // 2. Daily 5h slices + rolling 7d weekly window share ending at dateRange.endSec (clamped by billingStart)
-      const isToday = dateRange.date === todayStr;
-      const effectiveEnd = isToday ? Math.min(dateRange.endSec, now + 300) : dateRange.endSec;
-      const weeklyStart = Math.max(effectiveEnd - 7 * 86400, billingStart);
-      const dayEffectiveStart = Math.max(dateRange.startSec, billingStart);
-
-      const dayGroupRows = db.prepare(`
-        SELECT member_id, model, ts_bucket,
-          (input_tokens + output_tokens + thinking_tokens) AS total_tokens,
-          weighted_units
-        FROM usage_buckets
-        WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, dayEffectiveStart, dateRange.endSec)
-        .filter(r => matchPool(r.model));
-
-      const sliceDefs = [
-        { label: '00:00-05:00', startH: 0, endH: 5 },
-        { label: '05:00-10:00', startH: 5, endH: 10 },
-        { label: '10:00-15:00', startH: 10, endH: 15 },
-        { label: '15:00-20:00', startH: 15, endH: 20 },
-        { label: '20:00-24:00', startH: 20, endH: 24 }
-      ];
-      const windows5h = sliceDefs.map(s => ({
-        label: s.label,
-        startSec: dateRange.startSec + s.startH * 3600,
-        endSec: dateRange.startSec + s.endH * 3600,
-        member_units: 0,
-        member_tokens: 0,
-        group_units: 0,
-        group_tokens: 0,
-        share_pct: 0
-      }));
-
-      let memberDayUnits = 0;
-      let memberDayTokens = 0;
-      let groupDayUnits = 0;
-      let groupDayTokens = 0;
-
-      for (const r of dayGroupRows) {
-        const wu = Number(r.weighted_units || 0);
-        const tk = Number(r.total_tokens || 0);
-        groupDayUnits += wu;
-        groupDayTokens += tk;
-        const isMe = r.member_id === memberId;
-        if (isMe) {
-          memberDayUnits += wu;
-          memberDayTokens += tk;
-        }
-        const slice = windows5h.find(w => r.ts_bucket >= w.startSec && r.ts_bucket < w.endSec);
-        if (slice) {
-          slice.group_units += wu;
-          slice.group_tokens += tk;
-          if (isMe) {
-            slice.member_units += wu;
-            slice.member_tokens += tk;
-          }
-        }
-      }
-
-      for (const w of windows5h) {
-        w.member_units = Number(w.member_units.toFixed(2));
-        w.group_units = Number(w.group_units.toFixed(2));
-        w.share_pct = w.group_tokens > 0 ? Number((w.member_tokens / w.group_tokens * 100).toFixed(1)) : 0;
-      }
-
-      const activeSlices = windows5h.filter(w => w.member_tokens > 0);
-      const peakSlice = activeSlices.sort((a, b) => b.member_tokens - a.member_tokens)[0] || null;
-
-      let live5h = null;
-      if (isToday) {
-        const liveStart = Math.max(now - 5 * 3600, billingStart);
-        const liveRaw = db.prepare(`
-          SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot
-          FROM usage_buckets
-          WHERE group_id = ? AND ts_bucket >= ?
-        `).all(groupId, liveStart).filter(r => matchPool(r.model));
-        let mt = 0, gt = 0, mu = 0, gu = 0;
-        for (const r of liveRaw) {
-          const t = Number(r.tot || 0), u = Number(r.weighted_units || 0);
-          gt += t; gu += u;
-          if (r.member_id === memberId) { mt += t; mu += u; }
-        }
-        live5h = {
-          member_units: Number(mu.toFixed(2)),
-          member_tokens: mt,
-          group_units: Number(gu.toFixed(2)),
-          group_tokens: gt,
-          share_pct: gt > 0 ? Number((mt / gt * 100).toFixed(1)) : 0
-        };
-      }
-
-      const weeklyRaw = db.prepare(`
-        SELECT member_id, model, weighted_units, (input_tokens + output_tokens + thinking_tokens) AS tot
-        FROM usage_buckets
-        WHERE group_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-      `).all(groupId, weeklyStart, effectiveEnd).filter(r => matchPool(r.model));
-
-      let wmUnits = 0, wgUnits = 0, wmTokens = 0, wgTokens = 0;
-      for (const r of weeklyRaw) {
-        const t = Number(r.tot || 0), u = Number(r.weighted_units || 0);
-        wgTokens += t; wgUnits += u;
-        if (r.member_id === memberId) { wmTokens += t; wmUnits += u; }
-      }
-
-      // 3. Model x thinking tier breakdown on selected date
-      const rawModels = db.prepare(`
-        SELECT
-          model,
-          CASE thinking_tier
-            WHEN 'light' THEN 'low'
-            WHEN 'heavy' THEN 'high'
-            ELSE thinking_tier
-          END AS tier,
-          SUM(request_count) AS requests,
-          SUM(input_tokens) AS input_tokens,
-          SUM(output_tokens) AS output_tokens,
-          SUM(thinking_tokens) AS thinking_tokens,
-          SUM(cache_read_tokens) AS cache_read_tokens,
-          SUM(input_tokens + output_tokens + thinking_tokens) AS total_tokens,
-          ROUND(SUM(weighted_units), 2) AS weighted_units
-        FROM usage_buckets
-        WHERE group_id = ? AND member_id = ? AND ts_bucket >= ? AND ts_bucket < ?
-        GROUP BY model, tier
-        ORDER BY SUM(input_tokens + output_tokens + thinking_tokens) DESC
-      `).all(groupId, memberId, dayEffectiveStart, dateRange.endSec)
-        .filter(r => matchPool(r.model));
-
-      const tierOrder = ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'];
-      const modelGroupMap = new Map();
-      for (const r of rawModels) {
-        const entry = modelGroupMap.get(r.model) || {
-          model: r.model,
-          total_tokens: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          thinking_tokens: 0,
-          cache_read_tokens: 0,
-          weighted_units: 0,
-          requests: 0,
-          tiers_map: {}
-        };
-        const tKey = tierOrder.includes(r.tier) ? r.tier : 'unknown';
-        entry.total_tokens += Number(r.total_tokens || 0);
-        entry.input_tokens += Number(r.input_tokens || 0);
-        entry.output_tokens += Number(r.output_tokens || 0);
-        entry.thinking_tokens += Number(r.thinking_tokens || 0);
-        entry.cache_read_tokens += Number(r.cache_read_tokens || 0);
-        entry.weighted_units = Number((entry.weighted_units + Number(r.weighted_units || 0)).toFixed(2));
-        entry.requests += Number(r.requests || 0);
-        entry.tiers_map[tKey] = {
-          tier: tKey,
-          requests: Number(r.requests || 0),
-          input_tokens: Number(r.input_tokens || 0),
-          output_tokens: Number(r.output_tokens || 0),
-          thinking_tokens: Number(r.thinking_tokens || 0),
-          cache_read_tokens: Number(r.cache_read_tokens || 0),
-          total_tokens: Number(r.total_tokens || 0),
-          weighted_units: Number(r.weighted_units || 0)
-        };
-        modelGroupMap.set(r.model, entry);
-      }
-
-      const modelsBreakdown = [...modelGroupMap.values()]
-        .sort((a, b) => b.total_tokens - a.total_tokens)
-        .map(m => ({
-          model: m.model,
-          total_tokens: m.total_tokens,
-          input_tokens: m.input_tokens,
-          output_tokens: m.output_tokens,
-          thinking_tokens: m.thinking_tokens,
-          cache_read_tokens: m.cache_read_tokens,
-          weighted_units: m.weighted_units,
-          requests: m.requests,
-          tiers: ['xhigh', 'high', 'medium', 'low', 'none', 'unknown'].map(t => m.tiers_map[t] || {
-            tier: t,
-            requests: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_read_tokens: 0,
-            total_tokens: 0,
-            weighted_units: 0
-          })
-        }));
-
-      return sendJson(res, 200, {
-        group_id: groupId,
-        pool_filter: poolFilter,
-        member: {
-          member_id: member.member_id,
-          display_name: member.display_name,
-          active: member.active
-        },
-        monthly: {
-          month: monthRange.month,
-          summary: monthSummary,
-          days
-        },
-        daily: {
-          date: dateRange.date,
-          is_today: isToday,
-          member_units_day: Number(memberDayUnits.toFixed(2)),
-          member_tokens_day: memberDayTokens,
-          group_units_day: Number(groupDayUnits.toFixed(2)),
-          group_tokens_day: groupDayTokens,
-          day_share_pct: groupDayTokens > 0 ? Number((memberDayTokens / groupDayTokens * 100).toFixed(1)) : 0,
-          live_5h: live5h,
-          peak_5h: peakSlice,
-          windows_5h: windows5h.map(({ startSec, endSec, ...rest }) => rest),
-          weekly_7d: {
-            member_units: Number(wmUnits.toFixed(2)),
-            member_tokens: wmTokens,
-            group_units: Number(wgUnits.toFixed(2)),
-            group_tokens: wgTokens,
-            share_pct: wgTokens > 0 ? Number((wmTokens / wgTokens * 100).toFixed(1)) : 0
-          }
-        },
-        models_breakdown: modelsBreakdown
+      const detail = buildMemberDetailPayload({
+        groupId,
+        memberId,
+        month: url.searchParams.get('month'),
+        date: url.searchParams.get('date'),
+        pool: url.searchParams.get('pool'),
+        tzOffsetMin
       });
+      if (!detail) return sendJson(res, 404, { error: 'MEMBER_NOT_FOUND' });
+      return sendJson(res, 200, detail);
     }
 
     return sendJson(res, 404, { error: 'NOT_FOUND' });
@@ -2521,5 +2318,5 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v1.0.0 服务端已启动：http://0.0.0.0:${PORT}/admin`);
+  console.log(`✅ agy-radar v1.1.0 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
 });

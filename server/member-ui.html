@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-radar · 家庭组成员看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=1.1.0" />
+</head>
+<body>
+  <div class="wrap">
+    <!-- 未登录视图：家庭组成员邮箱登录 / 首次注册 -->
+    <div id="authView" class="auth-wrap" style="display:none;">
+      <div class="auth-card">
+        <div class="brand" style="justify-content:center;">
+          <span class="logo">🛰️</span>
+          <div>
+            <h1>家庭组成员门户 <small>v1.1</small></h1>
+            <div class="sub">使用已加入家庭组的 Google 邮箱查看本组实时额度</div>
+          </div>
+        </div>
+        <div class="auth-tabs">
+          <button id="tabLogin" class="auth-tab active" onclick="switchAuthTab('login')">会员登录</button>
+          <button id="tabRegister" class="auth-tab" onclick="switchAuthTab('register')">首次注册</button>
+        </div>
+        <div id="authErr" class="auth-err"></div>
+        <form id="authForm" class="auth-form" onsubmit="submitAuth(event)">
+          <input id="authEmail" type="email" required placeholder="输入家庭组 Google 邮箱（如 xxx@gmail.com）" autocomplete="username" />
+          <input id="authPwd" type="password" required minlength="6" placeholder="登录密码（首次注册请自设 ≥ 6 位密码）" autocomplete="current-password" />
+          <input id="authJoinCode" type="text" placeholder="6 位家庭组注册口令（向组长获取）" style="display:none;text-transform:uppercase;" />
+          <button id="authSubmitBtn" class="btn primary" type="submit" style="padding:10px;">登录查看我的家庭组</button>
+        </form>
+        <div class="muted" style="margin-top:14px;text-align:center;line-height:1.6;">
+          仅限组长后台已预录的家庭组邮箱注册，登录后仅可查看<strong>自己所属家庭组</strong>的只读信息。<br />
+          <a href="/admin" style="color:var(--blue);text-decoration:none;">组长管理后台入口 →</a>
+        </div>
+      </div>
+    </div>
+
+    <!-- 已登录视图：本家庭组只读实时看板 -->
+    <div id="appView" style="display:none;">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo">🛰️</span>
+          <div>
+            <h1><span id="grpTitle">我的家庭组</span> <small id="meBadge">-</small></h1>
+            <div class="sub" id="syncBanner">家庭组实时额度与 API 价值看板 · 每 5 分钟自动同步</div>
+          </div>
+        </div>
+        <div class="controls">
+          <select id="myGroupSel" onchange="onMyGroupChange()" class="w-sm" style="display:none;"></select>
+          <button class="btn primary" onclick="loadMemberDashboard()">刷新</button>
+          <button class="btn ghost" onclick="openPwdModal()">🔑 改密</button>
+          <button class="btn ghost" onclick="doLogout()">退出登录</button>
+        </div>
+      </header>
+
+      <!-- 0. 当天全组 API 人民币价值总额 -->
+      <section class="section" id="apiValueSection" style="display:none;">
+        <div class="value-banner" id="apiValueBanner"></div>
+      </section>
+
+      <!-- 1. 家庭组官方额度池剩余 -->
+      <section class="section">
+        <div class="pool-grid" id="officialPoolsGrid"></div>
+      </section>
+
+      <!-- 2. 本组全员卡片 -->
+      <section class="section">
+        <div class="sec-head">
+          <h2>👥 本家庭组成员用量 <small id="memberSubHint">点击任意成员卡片查看月度趋势、单日占比与模型 4 档明细</small></h2>
+        </div>
+        <div class="member-grid" id="memberGrid"></div>
+      </section>
+
+      <!-- 3. 成员下钻详情 -->
+      <section class="section detail-panel" id="detailPanel" style="display:none;">
+        <div class="detail-head">
+          <h2>🔍 <span id="dMemberName">-</span> · 用量下钻详情</h2>
+          <div class="controls">
+            <select id="poolFilter" onchange="onPoolFilterChange()">
+              <option value="all">全部模型池</option>
+              <option value="Gemini">💎 仅 Gemini 池</option>
+              <option value="Claude & GPT">🟠 仅 Claude & GPT 池</option>
+            </select>
+            <input type="month" id="monthPicker" onchange="onMonthChange()" />
+            <button class="btn xs ghost" onclick="shiftDay(-1)">‹</button>
+            <input type="date" id="datePicker" onchange="onDateChange()" />
+            <button class="btn xs ghost" id="nextDayBtn" onclick="shiftDay(1)">›</button>
+            <button class="btn xs ghost" onclick="jumpToday()">今天</button>
+            <button class="btn xs ghost" onclick="closeDetail()">收起</button>
+          </div>
+        </div>
+        <div class="subcard">
+          <div class="subcard-head">
+            <h3>📆 当月消耗总情况（<span id="dMonthLabel">-</span>）</h3>
+            <div class="pill-row" id="monthSummaryPills"></div>
+          </div>
+          <div class="day-chart" id="dayChart"></div>
+          <div class="hint">点击上方任意一天柱子，查看当天 5h/周占比及模型 × 4 档思考明细</div>
+        </div>
+        <div class="subcard">
+          <div class="subcard-head">
+            <h3>📊 选中日期占比（<span id="dDateLabel">-</span>）</h3>
+            <span class="muted" id="dDayTotal">-</span>
+          </div>
+          <div class="daily-ratio-grid" id="dailyRatioGrid"></div>
+          <div class="slices-row" id="slices5hRow"></div>
+        </div>
+        <div class="subcard">
+          <div class="subcard-head">
+            <h3>🧠 模型 × 思考强度分布与 API 价值</h3>
+            <div class="legend">
+              <span class="lg-dot t-low">Low</span><span class="lg-dot t-med">Medium</span>
+              <span class="lg-dot t-high">High</span><span class="lg-dot t-xhigh">XHigh</span>
+              <span class="lg-dot t-none">无思考/未知</span>
+            </div>
+          </div>
+          <div id="modelsList"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 修改密码弹窗 -->
+  <div class="drawer" id="pwdDrawer" style="display:none;">
+    <div class="drawer-box" style="max-width:400px;">
+      <div class="drawer-head">
+        <h3>🔑 修改登录密码</h3>
+        <button class="btn xs ghost" onclick="closePwdModal()">关闭</button>
+      </div>
+      <form class="auth-form" onsubmit="submitChangePwd(event)">
+        <input id="oldPwd" type="password" required placeholder="输入当前原密码" />
+        <input id="newPwd" type="password" required minlength="6" placeholder="输入新密码（至少 6 位）" />
+        <button class="btn primary" type="submit">保存新密码</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/member/member.js?v=1.1.0"></script>
+</body>
+</html>

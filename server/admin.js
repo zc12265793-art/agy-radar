@@ -2,6 +2,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[c]));
 const fmt = (n) => Number(n || 0).toLocaleString();
+const fmtCny = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtK = (n) => {
   const v = Number(n || 0);
   if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
@@ -109,11 +110,79 @@ function renderOfficialPools(familyPools) {
   }).join('');
 }
 
+function renderApiValueBanner(apiVal) {
+  const sec = document.getElementById('apiValueSection');
+  const box = document.getElementById('apiValueBanner');
+  if (!sec || !box || !apiVal) {
+    if (sec) sec.style.display = 'none';
+    return;
+  }
+  sec.style.display = 'block';
+  const fx = apiVal.fx || {};
+  const gemCny = apiVal.today_by_pool?.Gemini?.cny ?? 0;
+  const claudeCny = apiVal.today_by_pool?.['Claude & GPT']?.cny ?? 0;
+  box.innerHTML = `
+    <div>
+      <div class="value-main-lbl">💰 今日全组 API 等效价值总额（${esc(apiVal.date || '')}）</div>
+      <div class="value-big">${fmtCny(apiVal.today_cny)}</div>
+      <div class="value-sub">折合 $${Number(apiVal.today_usd || 0).toFixed(2)} USD · 实时汇率 1 USD = ${Number(fx.usd_to_cny || 7.25).toFixed(4)} CNY（与插件同源定价目录 ${esc(fx.catalog_version || '')}）</div>
+    </div>
+    <div class="value-chips">
+      <div class="value-chip"><span>💎 今日 Gemini 池</span><strong>${fmtCny(gemCny)}</strong></div>
+      <div class="value-chip"><span>🟠 今日 Claude &amp; GPT 池</span><strong>${fmtCny(claudeCny)}</strong></div>
+      <div class="value-chip"><span>📅 近 7 天全组累计</span><strong>${fmtCny(apiVal.week_7d_cny)}</strong></div>
+    </div>`;
+}
+
+function renderPortalInviteBox(groupInfo) {
+  const box = document.getElementById('portalInviteBox');
+  if (!box) return;
+  const code = String(groupInfo?.portal_join_code || '').trim();
+  if (!code) { box.innerHTML = ''; return; }
+  const inviteUrl = `${location.origin}/?code=${encodeURIComponent(code)}`;
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div><strong>🌐 家庭组成员自助网页入口</strong> · 当前组注册口令：<strong style="color:#38bdf8;letter-spacing:1px;">${esc(code)}</strong></div>
+      <div class="controls">
+        <button class="btn xs primary" onclick="copyPortalInvite('${esc(inviteUrl)}')">📋 复制专属注册链接</button>
+        <button class="btn xs ghost" onclick="rotateJoinCode()">🔄 刷新口令</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-top:5px;">成员点击此链接后，只需输入<strong>已预录的家庭组邮箱 + 自设登录密码</strong>，即可注册会员并只读查看本家庭组的额度与人民币消耗。</div>
+    <code style="margin-top:5px;">${esc(inviteUrl)}</code>`;
+}
+
+function copyPortalInvite(urlStr) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(urlStr).then(() => alert('已复制成员专属注册链接！直接发到家庭群即可。')).catch(() => prompt('请手动复制链接：', urlStr));
+  } else {
+    prompt('请手动复制链接：', urlStr);
+  }
+}
+
+async function rotateJoinCode() {
+  const group_id = grpInput.value.trim() || 'my-family';
+  if (!confirm(`确定为 [${group_id}] 生成新的 6 位注册口令吗？旧口令将立即失效（已注册成员不受影响）。`)) return;
+  const res = await fetch('/admin/groups', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id, rotate_join_code: true }) });
+  if (!res.ok) return alert('刷新口令失败');
+  loadDashboard({ silent: true });
+}
+
+async function resetPortalPassword(member_id) {
+  if (!confirm('确定重置该成员的网页登录密码并强制踢出其旧登录态吗？重置后成员可用注册链接重新设置密码。')) return;
+  const res = await fetch('/admin/members/toggle', { method: 'POST', headers: headers(), body: JSON.stringify({ member_id, reset_portal_password: true }) });
+  if (res.ok) {
+    alert('已重置该成员网页密码！');
+    loadDashboard({ silent: true });
+  }
+}
+
 async function loadDashboard({ silent = false } = {}) {
   const groupId = encodeURIComponent(grpInput.value.trim() || 'my-family');
+  const tzOffset = -new Date().getTimezoneOffset();
   const banner = document.getElementById('syncBanner');
   try {
-    const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=168`, { headers: headers() });
+    const res = await fetch(`/admin/dashboard?group_id=${groupId}&hours=168&tz_offset=${tzOffset}`, { headers: headers() });
     if (!res.ok) {
       if (!silent) alert('鉴权失败或服务异常: ' + res.status);
       else if (banner) banner.textContent = `⚠️ 同步异常 (HTTP ${res.status}) · 等待下次重试`;
@@ -143,6 +212,8 @@ async function loadDashboard({ silent = false } = {}) {
     }
     renderEnrollDrawer(pending);
 
+    renderApiValueBanner(data.api_value);
+    renderPortalInviteBox(data.group_info);
     renderOfficialPools(data.family_pools);
 
     const repCnt = data.family_pools?.active_reported_members || 0;
@@ -212,10 +283,15 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     if (Number(m.shared_host_peers || 0) >= 1) risks.push(`<span class="badge red">💻 同机双号</span>`);
     if (Number(m.last_seen_account_count || 1) >= 2) risks.push(`<span class="badge amber">🔀 切号${m.last_account_switches_24h || 0}次</span>`);
 
+    const todayCny = Number(m.api_value_today_cny || 0);
+    const weekCny = Number(m.api_value_7d_cny || 0);
     return `<div class="m-card ${selectedMemberId === m.member_id ? 'selected' : ''}" onclick="selectMember('${esc(m.member_id)}')">
       <div class="m-top">
         <div class="m-name"><span class="dot ${dotCls}"></span>${esc(m.display_name)}</div>
-        <span class="muted">${esc(stTitle)}</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="m-cny-pill" title="今日等效 API 价值（近7天累计 ${fmtCny(weekCny)}）">今日 ${fmtCny(todayCny)}</span>
+          <span class="muted">${esc(stTitle)}</span>
+        </div>
       </div>
       ${poolBlocks}
       <div class="risk-row">${trustTag}${hashTag}${risks.join('')}</div>
@@ -321,6 +397,7 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
   // 1. 当月总览 + 每日柱状图
   const ms = d.monthly.summary;
   document.getElementById('monthSummaryPills').innerHTML =
+    `<span class="pill" style="border-color:rgba(245,158,11,.45);">当月 API 价值 <strong style="color:#fbbf24;">${fmtCny(ms.api_value_cny)}</strong></span>` +
     `<span class="pill">总 Token <strong>${fmtK(ms.total_tokens)}</strong></span>` +
     `<span class="pill">输入 <strong>${fmtK(ms.input_tokens)}</strong></span>` +
     `<span class="pill">输出 <strong>${fmtK(ms.output_tokens)}</strong></span>` +
@@ -332,7 +409,7 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
   document.getElementById('dayChart').innerHTML = d.monthly.days.map(x => {
     const hPct = x.total_tokens > 0 ? Math.max(10, Math.round(x.total_tokens / maxDayTok * 100)) : 4;
     const cls = `${x.total_tokens > 0 ? 'has-data' : ''} ${x.date === selectedDate ? 'active' : ''}`;
-    return `<div class="day-col ${cls}" title="${x.date}: ${fmt(x.total_tokens)} tokens (${x.request_count} reqs)" onclick="selectDay('${x.date}')">
+    return `<div class="day-col ${cls}" title="${x.date}: ${fmtCny(x.api_value_cny)} · ${fmt(x.total_tokens)} tokens (${x.request_count} reqs)" onclick="selectDay('${x.date}')">
       <div class="day-bar-wrap"><div class="day-bar" style="height:${hPct}%"></div></div>
       <div class="day-num">${x.day}</div>
     </div>`;
@@ -340,7 +417,7 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
 
   // 2. 当天 5h 占比 + 截至当天周池占比
   const day = d.daily;
-  document.getElementById('dDayTotal').textContent = `当天消耗 ${fmt(day.member_tokens_day)} tokens（占全组当天 ${day.day_share_pct}%）`;
+  document.getElementById('dDayTotal').innerHTML = `当天 API 价值 <strong style="color:#fbbf24;">${fmtCny(day.member_api_value_day_cny)}</strong>（全组当日 ${fmtCny(day.group_api_value_day_cny)}）· 消耗 ${fmt(day.member_tokens_day)} tokens（占全组当天 ${day.day_share_pct}%）`;
   const main5h = day.live_5h || day.peak_5h;
   const label5h = day.live_5h ? '⚡ 当前实时 5h 占比' : (day.peak_5h ? `⚡ 当天峰值 5h 占比 (${day.peak_5h.label})` : '⚡ 当天 5h 周期占比');
   const pct5h = main5h ? main5h.share_pct : 0;
@@ -380,14 +457,15 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
         <td>${fmt(t.thinking_tokens)}</td>
         <td>${fmt(t.cache_read_tokens)}</td>
         <td>${fmt(t.requests)}</td>
+        <td style="color:#fbbf24;font-weight:700;">${fmtCny(t.api_value_cny)}</td>
       </tr>`).join('');
       return `<div class="model-card">
         <div class="model-head">
           <span class="model-name">${esc(m.model)}</span>
-          <span class="muted">合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求</span>
+          <span class="muted"><strong style="color:#fbbf24;">${fmtCny(m.api_value_cny)}</strong> · 合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求</span>
         </div>
         <table class="tier-table">
-          <thead><tr><th>思考强度 (4档)</th><th>总 Tokens</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th></tr></thead>
+          <thead><tr><th>思考强度 (4档)</th><th>总 Tokens</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th><th>API 价值 (¥)</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>`;
@@ -570,10 +648,12 @@ function renderManageList(members) {
     const moveSel = otherGroups.length
       ? `<select id="mv_${esc(m.member_id)}" style="padding:4px 6px;font-size:11.5px;"><option value="">调至其他组...</option>${otherGroups.map(g => `<option value="${esc(g.group_id)}">${esc(g.name || g.group_id)}</option>`).join('')}</select><button class="btn xs ghost" onclick="moveMember('${esc(m.member_id)}')">调组</button>`
       : '';
+    const regTxt = m.portal_registered ? ' · 🌐已注册网页' : ' · 未注册网页';
     return `<div class="manage-row" style="flex-wrap:wrap;gap:6px;">
-      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用' : '停用'} · ${claimTxt}${isTrusted ? ' · 👑余量授信' : ''}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
+      <span><strong>${esc(m.display_name)}</strong> <span class="muted">(${m.active ? '启用' : '停用'} · ${claimTxt}${regTxt}${isTrusted ? ' · 👑余量授信' : ''}${m.account_hash_prefix ? ' · 🔒' + esc(m.account_hash_prefix) : ''})</span></span>
       <div class="controls">
         ${moveSel}
+        ${m.portal_registered ? `<button class="btn xs ghost" onclick="resetPortalPassword('${esc(m.member_id)}')" title="清空该成员网页登录密码，便于重新注册">重置网页密码</button>` : ''}
         <button class="btn xs ghost" onclick="toggleQuotaTrust('${esc(m.member_id)}')" title="仅授信设备可更新全组官方 5h/周剩余 %">${isTrusted ? '取消授信' : '设为余量授信'}</button>
         <button class="btn xs ghost" onclick="allowReclaim('${esc(m.member_id)}')" title="换机或重装插件时开放一次自动认领">允许重领</button>
         <button class="btn xs ghost" onclick="toggleMember('${esc(m.member_id)}')">${m.active ? '停用' : '启用'}</button>

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v1.0 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=1.0.0" />
+  <title>agy-radar v1.1 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=1.1.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,11 +13,12 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v1.0</small></h1>
+          <h1>agy-radar <small>v1.1</small></h1>
           <div class="sub" id="syncBanner">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
         </div>
       </div>
       <div class="controls">
+        <a class="btn xs ghost" href="/" target="_blank" style="text-decoration:none;" title="打开成员自助登录门户">🌐 成员门户</a>
         <select id="groupId" onchange="onGroupChange()" class="w-sm" title="切换家庭组">
           <option value="my-family">my-family</option>
         </select>
@@ -29,6 +30,11 @@
         <button class="btn ghost" id="alertBtn" onclick="toggleDrawer('auditDrawer')">⚖️ 对账与告警</button>
       </div>
     </header>
+
+    <!-- 0. 当天全组 API 人民币等效价值总额 -->
+    <section class="section" id="apiValueSection" style="display:none;">
+      <div class="value-banner" id="apiValueBanner"></div>
+    </section>
 
     <!-- 1. 家庭组各官方额度池剩余（按 Gemini / Claude & GPT 分池展示） -->
     <section class="section">
@@ -109,7 +115,8 @@
           <h3>➕ 成员管理与预录自动归组</h3>
           <button class="btn xs ghost" onclick="toggleDrawer('manageDrawer')">关闭</button>
         </div>
-        <div class="muted" style="margin-bottom:8px;">直接预录成员邮箱即可：对方安装专属插件启用后，将<strong>自动归入当前家庭组</strong>（无需手动发 Token）。</div>
+        <div id="portalInviteBox" class="portal-invite-box" style="margin-bottom:12px;"></div>
+        <div class="muted" style="margin-bottom:8px;">直接预录成员邮箱即可：对方安装专属插件启用后，将<strong>自动归入当前家庭组</strong>（无需手动发 Token），且可直接用该邮箱在成员门户注册查看本组信息。</div>
         <div class="controls" style="margin-bottom:12px;">
           <input id="mName" placeholder="备注名（如：5x-一号）" />
           <input id="mEmail" placeholder="固定家庭组 Google 邮箱" style="flex:1;" />
@@ -166,6 +173,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=1.0.0"></script>
+  <script src="/admin/admin.js?v=1.1.0"></script>
 </body>
 </html>
