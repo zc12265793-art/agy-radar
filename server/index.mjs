@@ -22,6 +22,7 @@ import {
 } from './portal-auth.mjs';
 import { createDashboardBuilder } from './dashboard-service.mjs';
 import { createDetailBuilder } from './detail-service.mjs';
+import { createMuseBuilder, detectAndRecordWeeklyResets } from './muse-service.mjs';
 
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
@@ -177,6 +178,19 @@ db.exec(`
     reported_at INTEGER NOT NULL,
     PRIMARY KEY (group_id, member_id, pool_key)
   );
+
+  CREATE TABLE IF NOT EXISTS pool_reset_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL,
+    pool_key TEXT NOT NULL,
+    reset_kind TEXT NOT NULL,
+    prev_weekly_pct REAL,
+    new_weekly_pct REAL,
+    prev_reset_time TEXT,
+    new_reset_time TEXT,
+    early_hours REAL,
+    detected_at INTEGER NOT NULL
+  );
 `);
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
@@ -243,6 +257,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_members_group_active ON members(group_id, active);
   CREATE INDEX IF NOT EXISTS idx_members_account_hash ON members(allowed_account_hash);
   CREATE INDEX IF NOT EXISTS idx_tamper_group_ts ON tamper_logs(group_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_pre_group_ts ON pool_reset_events(group_id, detected_at DESC);
 `);
 
 // 仅对缺失起算时间的家庭组补齐默认起算点，保留各家庭组自定义起算时间且不破坏历史桶
@@ -860,185 +875,9 @@ function getGroupBillingStartAt(groupId) {
   return row && Number(row.billing_start_at) > 0 ? Number(row.billing_start_at) : DEFAULT_BILLING_START_AT;
 }
 
-function buildMuseEvaluation(groupId) {
-  const now = nowSec();
-  const billingStart = getGroupBillingStartAt(groupId);
-  const since5h = Math.max(now - 5 * 3600, billingStart);
-  const since7d = Math.max(now - 168 * 3600, billingStart);
-  const grp = db.prepare(`SELECT * FROM groups WHERE group_id = ?`).get(groupId) || {};
-  const rules = getGroupRules(groupId);
-
-  const rows = db.prepare(`
-    SELECT
-      m.member_id, m.display_name, m.active, m.last_heartbeat_at,
-      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_5h,
-      COALESCE(SUM(CASE WHEN u.ts_bucket >= ? THEN u.input_tokens + MAX(u.output_tokens, u.thinking_tokens) ELSE 0 END), 0) AS tokens_7d
-    FROM members m
-    LEFT JOIN usage_buckets u ON u.group_id = m.group_id AND m.member_id = u.member_id AND u.ts_bucket >= ?
-    WHERE m.group_id = ? AND m.active = 1
-    GROUP BY m.member_id
-    ORDER BY tokens_7d DESC, tokens_5h DESC
-  `).all(since5h, since7d, since7d, groupId);
-
-  const total5h = rows.reduce((s, x) => s + Number(x.tokens_5h || 0), 0);
-  const total7d = rows.reduce((s, x) => s + Number(x.tokens_7d || 0), 0);
-
-  const members = rows.map(r => ({
-    member_id: r.member_id,
-    display_name: r.display_name,
-    tokens_5h: Number(r.tokens_5h || 0),
-    share_5h_pct: total5h > 0 ? Number((Number(r.tokens_5h || 0) / total5h * 100).toFixed(1)) : 0,
-    tokens_7d: Number(r.tokens_7d || 0),
-    share_7d_pct: total7d > 0 ? Number((Number(r.tokens_7d || 0) / total7d * 100).toFixed(1)) : 0
-  }));
-
-  const exceeded = [];
-  const reasons = [];
-
-  const rem5h = grp.official_5h_remaining_pct !== null && grp.official_5h_remaining_pct !== undefined
-    ? Number(grp.official_5h_remaining_pct) : null;
-  const remWk = grp.official_weekly_remaining_pct !== null && grp.official_weekly_remaining_pct !== undefined
-    ? Number(grp.official_weekly_remaining_pct) : null;
-
-  if (rem5h !== null && rules.min_group_5h_remaining_pct > 0 && rem5h <= rules.min_group_5h_remaining_pct) {
-    reasons.push(`⚡ 家庭组 5h 额度池仅剩 ${rem5h}%（低于预警线 ${rules.min_group_5h_remaining_pct}%）`);
-  }
-  if (remWk !== null && rules.min_group_weekly_remaining_pct > 0 && remWk <= rules.min_group_weekly_remaining_pct) {
-    reasons.push(`📅 家庭组周额度池仅剩 ${remWk}%（低于预警线 ${rules.min_group_weekly_remaining_pct}%）`);
-  }
-
-  for (const m of members) {
-    const hits = [];
-    if (rules.max_member_5h_tokens > 0 && m.tokens_5h >= rules.max_member_5h_tokens) {
-      hits.push(`5h 消耗 ${m.tokens_5h.toLocaleString()} tokens（超限 ${rules.max_member_5h_tokens.toLocaleString()}）`);
-    }
-    if (rules.max_member_7d_tokens > 0 && m.tokens_7d >= rules.max_member_7d_tokens) {
-      hits.push(`周消耗 ${m.tokens_7d.toLocaleString()} tokens（超限 ${rules.max_member_7d_tokens.toLocaleString()}）`);
-    }
-    if (rules.max_member_5h_share_pct > 0 && members.length >= 2 && total5h > 50000 && m.share_5h_pct >= rules.max_member_5h_share_pct) {
-      hits.push(`5h 占比 ${m.share_5h_pct}%（超限 ${rules.max_member_5h_share_pct}%）`);
-    }
-    if (rules.max_member_7d_share_pct > 0 && members.length >= 2 && total7d > 200000 && m.share_7d_pct >= rules.max_member_7d_share_pct) {
-      hits.push(`周占比 ${m.share_7d_pct}%（超限 ${rules.max_member_7d_share_pct}%）`);
-    }
-    if (hits.length > 0) {
-      exceeded.push({ member_id: m.member_id, display_name: m.display_name, hits });
-      reasons.push(`👤 ${m.display_name}：${hits.join('；')}`);
-    }
-  }
-
-  const extraPools = [];
-  if (grp.official_pools_json) {
-    try {
-      const parsed = JSON.parse(grp.official_pools_json);
-      if (Array.isArray(parsed)) extraPools.push(...parsed);
-    } catch {}
-  }
-
-  const poolTokRows = db.prepare(`
-    SELECT member_id, model,
-      SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + MAX(output_tokens, thinking_tokens) ELSE 0 END) AS tok_5h,
-      SUM(input_tokens + MAX(output_tokens, thinking_tokens)) AS tok_7d
-    FROM usage_buckets
-    WHERE group_id = ? AND ts_bucket >= ?
-    GROUP BY member_id, model
-  `).all(since5h, groupId, since7d);
-
-  const memberPoolsMap = {};
-  const groupPoolsMap = { Gemini: { tokens_5h: 0, tokens_7d: 0 }, 'Claude & GPT': { tokens_5h: 0, tokens_7d: 0 } };
-  for (const r of poolTokRows) {
-    const pk = classifyModelPool(r.model);
-    if (!groupPoolsMap[pk]) groupPoolsMap[pk] = { tokens_5h: 0, tokens_7d: 0 };
-    groupPoolsMap[pk].tokens_5h += Number(r.tok_5h || 0);
-    groupPoolsMap[pk].tokens_7d += Number(r.tok_7d || 0);
-    if (!memberPoolsMap[r.member_id]) memberPoolsMap[r.member_id] = {};
-    if (!memberPoolsMap[r.member_id][pk]) memberPoolsMap[r.member_id][pk] = { tokens_5h: 0, tokens_7d: 0 };
-    memberPoolsMap[r.member_id][pk].tokens_5h += Number(r.tok_5h || 0);
-    memberPoolsMap[r.member_id][pk].tokens_7d += Number(r.tok_7d || 0);
-  }
-
-  const apiVal = computeApiValueSummary(groupId, { now, billingStart, tzOffsetMin: 480 });
-  const membersWithPools = members.map(m => ({
-    ...m,
-    today_api_cny: apiVal.by_member[m.member_id]?.today_cny ?? 0,
-    today_api_usd: apiVal.by_member[m.member_id]?.today_usd ?? 0,
-    pools: {
-      Gemini: memberPoolsMap[m.member_id]?.Gemini || { tokens_5h: 0, tokens_7d: 0 },
-      'Claude & GPT': memberPoolsMap[m.member_id]?.['Claude & GPT'] || { tokens_5h: 0, tokens_7d: 0 }
-    }
-  }));
-
-  const officialPoolsOut = extraPools.length ? extraPools : [
-    { pool_key: 'Gemini', remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, weekly_remaining_pct: remWk, weekly_reset_time: grp.official_weekly_reset_time || null }
-  ];
-
-  for (const p of officialPoolsOut) {
-    const r5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? Number(p.remaining_pct) : null;
-    const r7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? Number(p.weekly_remaining_pct) : null;
-    if (p.pool_key !== 'Gemini') {
-      if (r5 !== null && rules.min_group_5h_remaining_pct > 0 && r5 <= rules.min_group_5h_remaining_pct) {
-        reasons.push(`🟠 ${p.pool_key} 5h 池仅剩 ${r5}%（低于预警线 ${rules.min_group_5h_remaining_pct}%）`);
-      }
-      if (r7 !== null && rules.min_group_weekly_remaining_pct > 0 && r7 <= rules.min_group_weekly_remaining_pct) {
-        reasons.push(`🟠 ${p.pool_key} 周池仅剩 ${r7}%（低于预警线 ${rules.min_group_weekly_remaining_pct}%）`);
-      }
-    }
-  }
-
-  const recentTampers = db.prepare(`
-    SELECT display_name, event_type, summary FROM tamper_logs
-    WHERE group_id = ? AND created_at >= ?
-    ORDER BY created_at DESC LIMIT 5
-  `).all(groupId, now - 24 * 3600);
-  for (const t of recentTampers) {
-    reasons.push(`🛡️ 防篡改告警 [${t.event_type}]：${t.summary}`);
-  }
-
-  const lines = [
-    `STATUS: ${reasons.length > 0 ? 'ALERT' : 'OK'}`,
-    `🛰️ 家庭组 [${groupId}] 额度播报`,
-    `💰 今日全组 API 价值 (${apiVal.date})：¥${apiVal.today_cny.toFixed(2)}（约 $${apiVal.today_usd.toFixed(2)}，Gemini ¥${apiVal.today_by_pool.Gemini.cny.toFixed(2)} / Claude & GPT ¥${apiVal.today_by_pool['Claude & GPT'].cny.toFixed(2)}，汇率 ${apiVal.fx.usd_to_cny}）`,
-    ...officialPoolsOut.map(p => {
-      const gt = groupPoolsMap[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
-      const r5 = p.remaining_pct !== null && p.remaining_pct !== undefined ? p.remaining_pct + '%' : '待同步';
-      const r7 = p.weekly_remaining_pct !== null && p.weekly_remaining_pct !== undefined ? p.weekly_remaining_pct + '%' : '待同步';
-      return `• ${p.pool_key} 池：5h 剩 ${r5} ｜ 周池剩 ${r7}（已上报 5h ${gt.tokens_5h.toLocaleString()} tok）`;
-    }),
-    ...membersWithPools.map(m =>
-      `• 成员 ${m.display_name}：今日 ¥${Number(m.today_api_cny || 0).toFixed(2)} ｜ 5h ${m.tokens_5h.toLocaleString()} tok (Gemini ${m.pools.Gemini.tokens_5h.toLocaleString()} / Claude ${m.pools['Claude & GPT'].tokens_5h.toLocaleString()}) ｜ 7d ${m.tokens_7d.toLocaleString()} tok`
-    )
-  ];
-  if (reasons.length > 0) {
-    lines.push('🚨 超标/预警：', ...reasons.map(x => `  - ${x}`));
-  } else {
-    lines.push('✅ 当前全员用量正常，未触发超标阈值。');
-  }
-
-  return {
-    group_id: groupId,
-    checked_at: now,
-    status: reasons.length > 0 ? 'ALERT' : 'OK',
-    should_notify: reasons.length > 0,
-    api_value_today: {
-      date: apiVal.date,
-      cny: apiVal.today_cny,
-      usd: apiVal.today_usd,
-      by_pool: apiVal.today_by_pool,
-      week_7d_cny: apiVal.week_7d_cny,
-      fx: apiVal.fx
-    },
-    official_pools: officialPoolsOut,
-    family_pools: {
-      pool_5h: { remaining_pct: rem5h, reset_time: grp.official_5h_reset_time || null, updated_at: grp.official_5h_updated_at || null, group_tokens_5h: total5h },
-      pool_weekly: { remaining_pct: remWk, reset_time: grp.official_weekly_reset_time || null, updated_at: grp.official_weekly_updated_at || null, group_tokens_7d: total7d }
-    },
-    rules,
-    members: membersWithPools,
-    exceeded,
-    reasons,
-    notify_message: lines.join('\n')
-  };
-}
+const buildMuseEvaluation = createMuseBuilder({
+  db, nowSec, getGroupBillingStartAt, classifyModelPool, computeApiValueSummary, getGroupRules
+});
 
 async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
   if (!officialQuotas || typeof officialQuotas !== 'object') return;
@@ -1090,6 +929,23 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
     `).run(remWk, resetWk, ts, remWk, ts, groupId);
   }
   if (cleanPools.length > 0) {
+    let prevPools = [];
+    const oldGrp = db.prepare(`SELECT official_pools_json FROM groups WHERE group_id = ?`).get(groupId);
+    if (oldGrp?.official_pools_json) {
+      try { const p = JSON.parse(oldGrp.official_pools_json); if (Array.isArray(p)) prevPools = p; } catch {}
+    }
+    const resetEvs = detectAndRecordWeeklyResets(db, groupId, prevPools, cleanPools, ts);
+    for (const ev of resetEvs) {
+      if (ev.reset_kind === 'early_weekly') {
+        await emitAlert({
+          group_id: groupId,
+          alert_type: 'EARLY_WEEKLY_RESET_BONUS',
+          severity: 'info',
+          message: `🎉 恭喜全员！【${ev.pool_key}】周额度非正常提前重置（提前 ${ev.early_hours} 小时，周余量从 ${ev.prev_weekly_pct}% 回血至 ${ev.new_weekly_pct}%），大伙儿使劲蹬起来！`,
+          detail: ev
+        });
+      }
+    }
     db.prepare(`UPDATE groups SET official_pools_json = ?, official_5h_updated_at = COALESCE(?, official_5h_updated_at) WHERE group_id = ?`).run(JSON.stringify(cleanPools), ts, groupId);
   }
 }
@@ -2345,5 +2201,5 @@ setInterval(() => {
 }, 6 * 3600 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v1.1.1 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
+  console.log(`✅ agy-radar v1.1.2 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
 });
