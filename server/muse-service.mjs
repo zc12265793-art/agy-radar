@@ -150,37 +150,54 @@ export function createMuseBuilder({ db, nowSec, getGroupBillingStartAt, classify
     const reasons = recentTampers.map(t => `🛡️ 防篡改告警 [${t.event_type}]：${t.summary}`);
     const status = earlyResets.length > 0 ? 'BONUS_EARLY_RESET' : (reasons.length > 0 ? 'ALERT' : 'OK');
 
+    const fmtHM = (iso) => { const s = fmtUtc8(iso); return s ? s.slice(6) : ''; };
+    const fmtMD = (iso) => { const s = fmtUtc8(iso); return s ? s.slice(0, 5) : ''; };
+
     const lines = [
       `STATUS: ${status}`,
-      `🛰️ 家庭组 [${groupId}] 半小时额度战报（${fmtUtc8(now)} UTC+8）`,
-      `💰 今日全组 API 价值 (${apiVal.date})：¥${apiVal.today_cny.toFixed(2)}（约 $${apiVal.today_usd.toFixed(2)}｜Gemini ¥${apiVal.today_by_pool.Gemini.cny.toFixed(2)} / Claude & GPT ¥${apiVal.today_by_pool['Claude & GPT'].cny.toFixed(2)}）`
+      `🛰️ 家庭组额度战报 · ${fmtUtc8(now)}`,
+      `💰 今日全组 API 价值：¥${apiVal.today_cny.toFixed(2)}（约 $${apiVal.today_usd.toFixed(2)}）`
     ];
     if (earlyResets.length > 0) {
-      lines.push('🎉🎉🎉 恭喜全员！检测到【非正常提前 7 天重置】官方大放水，大伙儿使劲蹬起来！！');
+      lines.push('', '🎉🎉🎉 恭喜全员！官方非正常提前重置 7 天周额度啦，大伙儿使劲蹬起来！！');
       for (const ev of earlyResets) {
-        lines.push(`  🔥 [EVENT_ID: EARLY_RESET_${ev.id}] ${ev.pool_key} 池周余量从 ${ev.prev_weekly_pct}% 瞬间回血至 ${ev.new_weekly_pct}%（比原定重置提前 ${ev.early_hours} 小时）！`);
+        lines.push(`🔥 [EVENT_ID: EARLY_RESET_${ev.id}] ${ev.pool_key} 周余量 ${ev.prev_weekly_pct}% → ${ev.new_weekly_pct}%（提前 ${ev.early_hours} 小时回血！）`);
       }
     }
-    lines.push('📊 官方池实时剩余：');
+    lines.push('', '━━━━━━━━━━━━━━', '📊 官方剩余额度');
     for (const pk of ['Gemini', 'Claude & GPT']) {
       const p = officialPoolsOut.find(x => x.pool_key === pk) || {};
       const r5 = p.remaining_pct != null ? `${p.remaining_pct}%` : '待同步';
       const r7 = p.weekly_remaining_pct != null ? `${p.weekly_remaining_pct}%` : '待同步';
-      const t5 = p.reset_time ? ` (重置 ${fmtUtc8(p.reset_time)})` : '';
-      const t7 = p.weekly_reset_time ? ` (周重置 ${fmtUtc8(p.weekly_reset_time)})` : '';
-      lines.push(`• ${pk === 'Gemini' ? '💎' : '🟠'} ${pk}：5h 剩 ${r5}${t5} ｜ 周池剩 ${r7}${t7}`);
+      const t5 = p.reset_time ? ` (${fmtHM(p.reset_time)}重置)` : '';
+      const t7 = p.weekly_reset_time ? ` (${fmtMD(p.weekly_reset_time)})` : '';
+      const icon = pk === 'Gemini' ? '💎 Gemini' : '🟠 Claude';
+      lines.push(`${icon}：5h 剩 ${r5}${t5} ｜ 周剩 ${r7}${t7}`);
     }
-    lines.push('👥 成员两类模型明细（5h/周额度 + 输入/输出/缓存 Token）：');
-    for (const m of membersWithPools) {
-      lines.push(`▸ ${m.display_name}（今日 ¥${Number(m.today_api_cny || 0).toFixed(2)}）`);
+    lines.push('', '━━━━━━━━━━━━━━');
+    for (let idx = 0; idx < membersWithPools.length; idx++) {
+      const m = membersWithPools[idx];
+      if (idx > 0) lines.push('');
+      lines.push(`👤 ${m.display_name} · 今日 ¥${Number(m.today_api_cny || 0).toFixed(2)}`);
       for (const pk of ['Gemini', 'Claude & GPT']) {
         const s = m.pools[pk];
-        const tag = pk === 'Gemini' ? '💎 Gemini' : '🟠 Claude&GPT';
-        lines.push(`  ${tag} 5h：已用约 ${s.est_pool_5h_used_pct}% (占已报 ${s.share_5h_pct}%)｜输入 ${fmtTok(s.input_5h)} / 输出 ${fmtTok(s.output_5h)} / 缓存 ${fmtTok(s.cache_5h)}`);
-        lines.push(`  ${tag} 周：已用约 ${s.est_pool_7d_used_pct}% (占已报 ${s.share_7d_pct}%)｜输入 ${fmtTok(s.input_7d)} / 输出 ${fmtTok(s.output_7d)} / 缓存 ${fmtTok(s.cache_7d)}`);
+        const tag = pk === 'Gemini' ? '💎 Gemini' : '🟠 Claude & GPT';
+        lines.push(tag);
+        const has5h = s.input_5h + s.output_5h + s.cache_5h > 0;
+        const has7d = s.input_7d + s.output_7d + s.cache_7d > 0;
+        if (!has5h && !has7d) {
+          lines.push(`  • 5h 0% ｜ 周 0%（暂无消耗）`);
+        } else {
+          lines.push(has5h
+            ? `  • 5h 已用 ${s.est_pool_5h_used_pct}%｜入 ${fmtTok(s.input_5h)} / 出 ${fmtTok(s.output_5h)} / 缓 ${fmtTok(s.cache_5h)}`
+            : `  • 5h 已用 0%（暂无消耗）`);
+          lines.push(has7d
+            ? `  • 周 已用 ${s.est_pool_7d_used_pct}%｜入 ${fmtTok(s.input_7d)} / 出 ${fmtTok(s.output_7d)} / 缓 ${fmtTok(s.cache_7d)}`
+            : `  • 周 已用 0%（暂无消耗）`);
+        }
       }
     }
-    if (reasons.length > 0) lines.push('🚨 安全告警：', ...reasons.map(x => `  - ${x}`));
+    if (reasons.length > 0) lines.push('', '🚨 安全告警：', ...reasons.map(x => `  - ${x}`));
 
     return {
       group_id: groupId, checked_at: now, status, should_notify: true,
