@@ -79,11 +79,12 @@ function renderOfficialPools(familyPools) {
     const reset5 = p.reset_5h_time ? '重置 ' + new Date(p.reset_5h_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     const reset7 = p.reset_weekly_time ? '重置 ' + new Date(p.reset_weekly_time).toLocaleDateString() : '';
     const warnHtml = p.has_unreported_drain
-      ? `<div class="pool-warn">⚠️ 官方 5h 已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，但已接入成员在该池上报为 0 tokens（说明存在未安装插件的小伙伴正在使用此池）</div>`
+      ? `<div class="pool-warn">⚠️ 官方 5h 已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，明显高于已接入成员本轮实报（说明存在未安装插件的成员或设备消耗）</div>`
       : '';
-    const upd = p.updated_at ? '组长同步于 ' + new Date(p.updated_at * 1000).toLocaleTimeString() : '待组长同步';
+    const srcLabel = p.quota_source === 'peer_relay' ? '组员实时接力于 ' : '组长核准于 ';
+    const upd = p.updated_at ? srcLabel + new Date(p.updated_at * 1000).toLocaleTimeString() : '待同步';
     const peerHtml = p.peer_sample_count > 0
-      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员参考中位数 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.leader_stale ? '（组长已离线 >15m，可参考此值）' : '（已与组长自动比对）'}</div>`
+      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员参考中位数 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.quota_source === 'peer_relay' ? '（组长已离线 >15m，当前自动接力生效中）' : '（已与组长核准比对）'}</div>`
       : '';
     return `<div class="pool-card">
       <div class="pool-head">
@@ -287,22 +288,26 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     const trustTag = Number(m.is_trusted_quota_source || 0) === 1 ? `<span class="badge green" title="授信设备：仅此设备可更新官方 5h/周余量">👑 余量授信</span>` : '';
 
     const poolBlocks = poolKeys.map(pk => {
-      const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: 0, tokens_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: 0 };
+      const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, cny_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: null, tokens_7d: 0, cny_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: null };
       const isClaude = /claude|gpt/i.test(pk);
-      const p5 = Number(pu.est_pool_5h_used_pct || 0);
-      const p7 = Number(pu.est_pool_7d_used_pct || 0);
-      const note = activeReportedCount <= 1 && (pu.tokens_5h > 0 || pu.tokens_7d > 0) ? ' (待全员接入后精确分摊)' : '';
+      const p5 = pu.est_pool_5h_used_pct;
+      const p7 = pu.est_pool_7d_used_pct;
+      const wkLabel = pu.weekly_basis === 'early_reset' ? '📅 重置后周池' : '📅 本轮周池';
+      const val5Txt = pu.tokens_5h > 0 ? (p5 != null ? `${p5}%` : `本轮 ${fmtCny(pu.cny_5h)}`) : '0%';
+      const val7Txt = pu.tokens_7d > 0 ? (p7 != null ? `${p7}%` : `本轮 ${fmtCny(pu.cny_7d)}`) : '0%';
+      const bar5W = pu.tokens_5h > 0 ? Math.min(100, p5 != null ? p5 : pu.share_5h_pct) : 0;
+      const bar7W = pu.tokens_7d > 0 ? Math.min(100, p7 != null ? p7 : pu.share_7d_pct) : 0;
       return `<div class="m-pool-box">
         <div class="m-pool-tag ${isClaude ? 'claude' : ''}">${isClaude ? '🟠' : '💎'} ${esc(pk)} 池</div>
         <div class="m-metric">
-          <div class="m-metric-row"><span>⚡ 5h 已用</span><strong>${pu.tokens_5h > 0 ? p5 + '%' : '0%'}</strong></div>
-          <div class="bar"><div class="fill c-5h" style="width:${Math.min(100, p5)}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_5h)} tokens · 占已上报 ${pu.share_5h_pct}%${note}</div>
+          <div class="m-metric-row"><span>⚡ 本轮 5h</span><strong>${val5Txt}</strong></div>
+          <div class="bar"><div class="fill c-5h" style="width:${bar5W}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_5h)} tok · ${fmtCny(pu.cny_5h)} · 占已报 ${pu.share_5h_pct}%${pu.unmonitored_5h ? ' (含未接入消耗)' : ''}</div>
         </div>
         <div class="m-metric">
-          <div class="m-metric-row"><span>📅 周池已用</span><strong>${pu.tokens_7d > 0 ? p7 + '%' : '0%'}</strong></div>
-          <div class="bar"><div class="fill c-7d" style="width:${Math.min(100, p7)}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_7d)} tokens · 占已上报 ${pu.share_7d_pct}%</div>
+          <div class="m-metric-row"><span>${wkLabel}</span><strong>${val7Txt}</strong></div>
+          <div class="bar"><div class="fill c-7d" style="width:${bar7W}%"></div></div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_7d)} tok · ${fmtCny(pu.cny_7d)} · 占已报 ${pu.share_7d_pct}%${pu.unmonitored_7d ? ' (含未接入消耗)' : ''}</div>
         </div>
       </div>`;
     }).join('');

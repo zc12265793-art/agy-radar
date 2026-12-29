@@ -1,9 +1,11 @@
 /**
- * @fileoverview 家庭组总览看板聚合服务（同时服务 /admin/dashboard 与 /api/member/dashboard 严格隔离视图）。
+ * @fileoverview 家庭组总览看板聚合服务（支持组长离线自动接力、周期精准对齐、未接入掉电防误摊与成员只读隔离）。
  */
 export function createDashboardBuilder({
   db, nowSec, getGroupBillingStartAt, classifyModelPool, getPoolEstimate,
-  computeMedian, computeApiValueSummary, getGroupRules, isStrictWhitelistMode, ensureGroupJoinCode
+  computeMedian, computeApiValueSummary, getGroupRules, isStrictWhitelistMode, ensureGroupJoinCode,
+  computeBucketCostUsd, usdToCny, roundUsd,
+  resolveEffectiveOfficialPools, resolvePoolCycleWindows, detectUnmonitoredDrain
 }) {
   return function buildDashboardPayload({
     groupId, hours = 168, tzOffsetMin = 480, isAdmin = true, viewerMemberId = null, viewerGroups = []
@@ -41,79 +43,53 @@ export function createDashboardBuilder({
       ORDER BY m.active DESC, units_7d DESC, units_5h DESC, total_tokens DESC
     `).all(since, since, since, since, since, since5h, since5h, since7d, since7d, Math.min(since, since7d), groupId);
 
-    const totalUnits5h = rawLeaderboard.reduce((s, m) => s + Number(m.units_5h || 0), 0);
-    const totalTokens5h = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_5h || 0), 0);
-    const totalUnits7d = rawLeaderboard.reduce((s, m) => s + Number(m.units_7d || 0), 0);
-    const totalTokens7d = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_7d || 0), 0);
-    const totalUnitsWin = rawLeaderboard.reduce((s, m) => s + Number(m.weighted_units || 0), 0);
-    const totalTokensWin = rawLeaderboard.reduce((s, m) => s + Number(m.total_tokens || 0), 0);
-
-    const quotaHistory = db.prepare(`SELECT * FROM quota_checks WHERE group_id = ? ORDER BY checked_at DESC LIMIT 10`).all(groupId);
-    const latestWeekly = quotaHistory.find(q => q.pool_type === 'weekly') || null;
-    const latest5h = quotaHistory.find(q => q.pool_type === '5h') || null;
-    const cumUnitsAll = Number(db.prepare(`SELECT ROUND(COALESCE(SUM(weighted_units), 0), 3) AS u FROM usage_buckets WHERE group_id = ?`).get(groupId).u || 0);
-
-    const est5h = getPoolEstimate(groupId, '5h', latest5h, cumUnitsAll);
-    const estWeekly = getPoolEstimate(groupId, 'weekly', latestWeekly, cumUnitsAll);
-    if (groupInfo?.official_5h_remaining_pct != null && (!est5h.checked_at || Number(groupInfo.official_5h_updated_at || 0) >= est5h.checked_at)) {
-      const rem = Number(groupInfo.official_5h_remaining_pct);
-      Object.assign(est5h, { remaining_pct: rem, estimated_remaining_pct: rem, used_pct: Number((100 - rem).toFixed(1)), checked_at: Number(groupInfo.official_5h_updated_at || 0), reset_time: groupInfo.official_5h_reset_time || null, source: 'plugin_live' });
-    }
-    if (groupInfo?.official_weekly_remaining_pct != null && (!estWeekly.checked_at || Number(groupInfo.official_weekly_updated_at || 0) >= estWeekly.checked_at)) {
-      const rem = Number(groupInfo.official_weekly_remaining_pct);
-      Object.assign(estWeekly, { remaining_pct: rem, estimated_remaining_pct: rem, used_pct: Number((100 - rem).toFixed(1)), checked_at: Number(groupInfo.official_weekly_updated_at || 0), reset_time: groupInfo.official_weekly_reset_time || null, source: 'plugin_live' });
+    const effPools = resolveEffectiveOfficialPools(db, groupId, groupInfo, now, computeMedian);
+    const poolWins = {};
+    let minQueryTs = now;
+    for (const p of effPools) {
+      const w = resolvePoolCycleWindows(db, groupId, p, now, billingStart);
+      poolWins[p.pool_key] = w;
+      minQueryTs = Math.min(minQueryTs, w.start5h, w.startWeekly);
     }
 
-    let officialPools = [];
-    if (groupInfo?.official_pools_json) { try { officialPools = JSON.parse(groupInfo.official_pools_json); } catch {} }
-    if (!officialPools.length) {
-      officialPools = [{ pool_key: 'Gemini', remaining_pct: est5h.remaining_pct, reset_time: est5h.reset_time || null, weekly_remaining_pct: estWeekly.remaining_pct, weekly_reset_time: estWeekly.reset_time || null }];
-    }
+    const cycleBuckets = db.prepare(`
+      SELECT member_id, model, ts_bucket, input_tokens, output_tokens, thinking_tokens, cache_read_tokens
+      FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ?
+    `).all(groupId, minQueryTs);
 
-    const poolRows = db.prepare(`
-      SELECT member_id, model,
-        SUM(CASE WHEN ts_bucket >= ? THEN input_tokens + MAX(output_tokens, thinking_tokens) ELSE 0 END) AS tok_5h,
-        SUM(input_tokens + MAX(output_tokens, thinking_tokens)) AS tok_7d
-      FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ? GROUP BY member_id, model
-    `).all(since5h, groupId, since7d);
-    const groupPoolTotals = {};
-    const memberPoolTotals = {};
-    for (const p of officialPools) groupPoolTotals[p.pool_key] = { tokens_5h: 0, tokens_7d: 0 };
-    for (const r of poolRows) {
+    const mk = () => ({ tokens_5h: 0, usd_5h: 0, tokens_7d: 0, usd_7d: 0 });
+    const groupPoolTotals = {}, memberPoolTotals = {};
+    for (const p of effPools) groupPoolTotals[p.pool_key] = mk();
+    for (const r of cycleBuckets) {
       const pk = classifyModelPool(r.model);
-      if (!groupPoolTotals[pk]) groupPoolTotals[pk] = { tokens_5h: 0, tokens_7d: 0 };
-      const t5 = Number(r.tok_5h || 0), t7 = Number(r.tok_7d || 0);
-      groupPoolTotals[pk].tokens_5h += t5; groupPoolTotals[pk].tokens_7d += t7;
+      const w = poolWins[pk] || { start5h: since5h, startWeekly: since7d };
+      const tsB = Number(r.ts_bucket || 0);
+      const in5 = tsB >= w.start5h, in7 = tsB >= w.startWeekly;
+      if (!in5 && !in7) continue;
+      const tk = Number(r.input_tokens || 0) + Math.max(Number(r.output_tokens || 0), Number(r.thinking_tokens || 0));
+      const { usd } = computeBucketCostUsd(r);
+      if (!groupPoolTotals[pk]) groupPoolTotals[pk] = mk();
       if (!memberPoolTotals[r.member_id]) memberPoolTotals[r.member_id] = {};
-      if (!memberPoolTotals[r.member_id][pk]) memberPoolTotals[r.member_id][pk] = { tokens_5h: 0, tokens_7d: 0 };
-      memberPoolTotals[r.member_id][pk].tokens_5h += t5; memberPoolTotals[r.member_id][pk].tokens_7d += t7;
+      if (!memberPoolTotals[r.member_id][pk]) memberPoolTotals[r.member_id][pk] = mk();
+      for (const t of [groupPoolTotals[pk], memberPoolTotals[r.member_id][pk]]) {
+        if (in5) { t.tokens_5h += tk; t.usd_5h += usd; }
+        if (in7) { t.tokens_7d += tk; t.usd_7d += usd; }
+      }
     }
 
-    const peerSnaps = db.prepare(`
-      SELECT s.pool_key, s.remaining_5h_pct, s.remaining_weekly_pct, m.is_trusted_quota_source
-      FROM member_quota_snapshots s JOIN members m ON m.member_id = s.member_id AND m.group_id = s.group_id
-      WHERE s.group_id = ? AND s.reported_at >= ? AND m.active = 1
-    `).all(groupId, now - 1800);
-
-    const enrichedOfficialPools = officialPools.map(p => {
-      const tot = groupPoolTotals[p.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
-      const rem5 = p.remaining_pct != null ? Number(p.remaining_pct) : null;
-      const rem7 = p.weekly_remaining_pct != null ? Number(p.weekly_remaining_pct) : null;
-      const used5 = rem5 !== null ? Number((100 - rem5).toFixed(1)) : null;
-      const used7 = rem7 !== null ? Number((100 - rem7).toFixed(1)) : null;
-      const nonLeader = peerSnaps.filter(r => r.pool_key === p.pool_key && Number(r.is_trusted_quota_source || 0) === 0);
-      const updAt = groupInfo?.official_5h_updated_at || est5h.checked_at || null;
+    const enrichedOfficialPools = effPools.map(p => {
+      const tot = groupPoolTotals[p.pool_key] || mk();
       const poolToday = apiVal.today_by_pool[p.pool_key] || { usd: 0, cny: 0 };
+      const unmon5 = detectUnmonitoredDrain(p.used_5h_pct, tot.tokens_5h, tot.usd_5h, p.pool_key);
+      const unmon7 = detectUnmonitoredDrain(p.used_weekly_pct, tot.tokens_7d, tot.usd_7d, p.pool_key);
       return {
-        pool_key: p.pool_key, remaining_5h_pct: rem5, used_5h_pct: used5, reset_5h_time: p.reset_time || null,
-        remaining_weekly_pct: rem7, used_weekly_pct: used7, reset_weekly_time: p.weekly_reset_time || null,
-        reported_tokens_5h: tot.tokens_5h, reported_tokens_7d: tot.tokens_7d,
+        ...p,
+        reported_tokens_5h: tot.tokens_5h, reported_cny_5h: usdToCny(tot.usd_5h),
+        reported_tokens_7d: tot.tokens_7d, reported_cny_7d: usdToCny(tot.usd_7d),
+        weekly_basis: poolWins[p.pool_key]?.weeklyBasis || 'rolling_7d',
         today_api_cny: poolToday.cny, today_api_usd: poolToday.usd,
-        has_unreported_drain: Boolean((used5 !== null && used5 >= 3 && tot.tokens_5h === 0) || (used7 !== null && used7 >= 3 && tot.tokens_7d === 0)),
-        updated_at: updAt, leader_stale: !updAt || (now - Number(updAt)) > 900,
-        peer_sample_count: nonLeader.length,
-        peer_ref_5h_pct: computeMedian(nonLeader.map(r => r.remaining_5h_pct != null ? Number(r.remaining_5h_pct) : NaN)),
-        peer_ref_weekly_pct: computeMedian(nonLeader.map(r => r.remaining_weekly_pct != null ? Number(r.remaining_weekly_pct) : NaN))
+        unmonitored_5h: unmon5, unmonitored_7d: unmon7,
+        has_unreported_drain: Boolean(unmon5 || unmon7)
       };
     });
 
@@ -124,21 +100,21 @@ export function createDashboardBuilder({
       for (const r of db.prepare(`SELECT member_id, SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS c, SUM(CASE WHEN severity != 'critical' THEN 1 ELSE 0 END) AS w FROM tamper_logs WHERE group_id = ? AND created_at >= ? GROUP BY member_id`).all(groupId, since7d)) { critMap.set(r.member_id, Number(r.c || 0)); warnMap.set(r.member_id, Number(r.w || 0)); }
     }
 
+    const totalTokens5h = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_5h || 0), 0);
+    const totalTokens7d = rawLeaderboard.reduce((s, m) => s + Number(m.tokens_7d || 0), 0);
     const baseMembers = isAdmin ? rawLeaderboard : rawLeaderboard.filter(m => m.active === 1);
     let leaderboard = baseMembers.map(m => {
-      const share5h = totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0;
-      const share7d = totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0;
       const poolsUsage = {};
       for (const ep of enrichedOfficialPools) {
-        const mt = memberPoolTotals[m.member_id]?.[ep.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
-        const gt = groupPoolTotals[ep.pool_key] || { tokens_5h: 0, tokens_7d: 0 };
-        const s5 = gt.tokens_5h > 0 ? Number((mt.tokens_5h / gt.tokens_5h * 100).toFixed(1)) : 0;
-        const s7 = gt.tokens_7d > 0 ? Number((mt.tokens_7d / gt.tokens_7d * 100).toFixed(1)) : 0;
+        const mt = memberPoolTotals[m.member_id]?.[ep.pool_key] || mk();
+        const gt = groupPoolTotals[ep.pool_key] || mk();
+        const s5 = gt.usd_5h > 0 ? Number((mt.usd_5h / gt.usd_5h * 100).toFixed(1)) : (gt.tokens_5h > 0 ? Number((mt.tokens_5h / gt.tokens_5h * 100).toFixed(1)) : 0);
+        const s7 = gt.usd_7d > 0 ? Number((mt.usd_7d / gt.usd_7d * 100).toFixed(1)) : (gt.tokens_7d > 0 ? Number((mt.tokens_7d / gt.tokens_7d * 100).toFixed(1)) : 0);
         poolsUsage[ep.pool_key] = {
-          tokens_5h: mt.tokens_5h, share_5h_pct: s5,
-          est_pool_5h_used_pct: (ep.used_5h_pct !== null && mt.tokens_5h > 0) ? Number((ep.used_5h_pct * s5 / 100).toFixed(1)) : 0,
-          tokens_7d: mt.tokens_7d, share_7d_pct: s7,
-          est_pool_7d_used_pct: (ep.used_weekly_pct !== null && mt.tokens_7d > 0) ? Number((ep.used_weekly_pct * s7 / 100).toFixed(1)) : 0
+          tokens_5h: mt.tokens_5h, cny_5h: usdToCny(mt.usd_5h), share_5h_pct: s5, unmonitored_5h: ep.unmonitored_5h,
+          est_pool_5h_used_pct: (!ep.unmonitored_5h && ep.used_5h_pct != null && mt.tokens_5h > 0) ? Number((ep.used_5h_pct * s5 / 100).toFixed(1)) : null,
+          tokens_7d: mt.tokens_7d, cny_7d: usdToCny(mt.usd_7d), share_7d_pct: s7, unmonitored_7d: ep.unmonitored_7d, weekly_basis: ep.weekly_basis,
+          est_pool_7d_used_pct: (!ep.unmonitored_7d && ep.used_weekly_pct != null && mt.tokens_7d > 0) ? Number((ep.used_weekly_pct * s7 / 100).toFixed(1)) : null
         };
       }
       const mv = apiVal.by_member[m.member_id] || { today_cny: 0, today_usd: 0, week_7d_cny: 0, week_7d_usd: 0 };
@@ -146,7 +122,9 @@ export function createDashboardBuilder({
         member_id: m.member_id, display_name: m.display_name, active: m.active,
         is_trusted_quota_source: m.is_trusted_quota_source, last_heartbeat_at: m.last_heartbeat_at,
         last_account_mode: m.last_account_mode, total_tokens: m.total_tokens, tokens_5h: m.tokens_5h, tokens_7d: m.tokens_7d,
-        share_5h_pct: share5h, share_7d_pct: share7d, pools_usage: poolsUsage,
+        share_5h_pct: totalTokens5h > 0 ? Number((Number(m.tokens_5h || 0) / totalTokens5h * 100).toFixed(1)) : 0,
+        share_7d_pct: totalTokens7d > 0 ? Number((Number(m.tokens_7d || 0) / totalTokens7d * 100).toFixed(1)) : 0,
+        pools_usage: poolsUsage,
         api_value_today_cny: mv.today_cny, api_value_today_usd: mv.today_usd,
         api_value_7d_cny: mv.week_7d_cny, api_value_7d_usd: mv.week_7d_usd
       };
@@ -167,18 +145,20 @@ export function createDashboardBuilder({
       today_by_pool: apiVal.today_by_pool, week_7d_cny: apiVal.week_7d_cny, week_7d_usd: apiVal.week_7d_usd,
       unpriced_buckets: apiVal.unpriced_buckets, fx: apiVal.fx
     };
+    const gemEff = enrichedOfficialPools.find(p => p.pool_key === 'Gemini') || {};
     const baseRes = {
       group_id: groupId, group_name: groupInfo?.name || groupId, api_value: apiValueOut,
       family_pools: {
         active_reported_members: rawLeaderboard.filter(m => m.active && m.last_heartbeat_at).length,
-        pool_5h: { ...est5h, group_units_5h: Number(totalUnits5h.toFixed(2)), group_tokens_5h: totalTokens5h },
-        pool_weekly: { ...estWeekly, group_units_7d: Number(totalUnits7d.toFixed(2)), group_tokens_7d: totalTokens7d },
+        pool_5h: { remaining_pct: gemEff.remaining_5h_pct ?? null, used_pct: gemEff.used_5h_pct ?? null, reset_time: gemEff.reset_5h_time || null, group_tokens_5h: totalTokens5h },
+        pool_weekly: { remaining_pct: gemEff.remaining_weekly_pct ?? null, used_pct: gemEff.used_weekly_pct ?? null, reset_time: gemEff.reset_weekly_time || null, group_tokens_7d: totalTokens7d },
         official_pools: enrichedOfficialPools
       },
       leaderboard
     };
     if (!isAdmin) return { ...baseRes, viewer_member_id: viewerMemberId, my_groups: viewerGroups };
 
+    const quotaHistory = db.prepare(`SELECT * FROM quota_checks WHERE group_id = ? ORDER BY checked_at DESC LIMIT 10`).all(groupId);
     const allGroups = db.prepare(`SELECT g.group_id, g.name, g.billing_start_at, g.portal_join_code, (SELECT COUNT(*) FROM members m WHERE m.group_id = g.group_id AND m.active = 1) AS active_members FROM groups g ORDER BY g.created_at ASC`).all();
     const pendingEnrollments = db.prepare(`SELECT id, account_hash, masked_email, device_hash, client_version, first_seen_at, last_seen_at FROM pending_enrollments ORDER BY last_seen_at DESC LIMIT 50`).all().map(e => ({ ...e, account_hash_prefix: e.account_hash.slice(0, 8) }));
     const activeAlerts = db.prepare(`SELECT * FROM alerts WHERE group_id = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 50`).all(groupId);
@@ -187,8 +167,7 @@ export function createDashboardBuilder({
       ...baseRes, window_hours: hours, strict_whitelist_mode: isStrictWhitelistMode(),
       group_info: groupInfo, all_groups: allGroups, pending_enrollments: pendingEnrollments,
       tamper_logs: tamperLogs, rules: getGroupRules(groupId),
-      pool_summary: { total_units_5h: Number(totalUnits5h.toFixed(2)), total_tokens_5h: totalTokens5h, total_units_7d: Number(totalUnits7d.toFixed(2)), total_tokens_7d: totalTokens7d, total_units_window: Number(totalUnitsWin.toFixed(2)), total_tokens_window: totalTokensWin },
-      reconciliation: { latest_weekly: latestWeekly, latest_5h: latest5h, history: quotaHistory },
+      reconciliation: { latest_weekly: quotaHistory.find(q => q.pool_type === 'weekly') || null, latest_5h: quotaHistory.find(q => q.pool_type === '5h') || null, history: quotaHistory },
       alerts: activeAlerts
     };
   };

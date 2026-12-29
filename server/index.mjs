@@ -23,6 +23,12 @@ import {
 import { createDashboardBuilder } from './dashboard-service.mjs';
 import { createDetailBuilder } from './detail-service.mjs';
 import { createMuseBuilder, detectAndRecordWeeklyResets } from './muse-service.mjs';
+import {
+  LEADER_STALE_SEC,
+  resolveEffectiveOfficialPools,
+  resolvePoolCycleWindows,
+  detectUnmonitoredDrain
+} from './cycle-window.mjs';
 
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
@@ -195,6 +201,7 @@ db.exec(`
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const TRUSTED_CLIENT_FINGERPRINTS = new Set([
+  '228cf243337d2aa91894bb4e0f6c753f94913e93871a36ea280f667fb2b3ffcf', // agy-family-monitor v1.4.2
   '78177ab781bce723928b4285192111098dc30d0fbd30732b5c2eaf2313180931', // agy-family-monitor v1.4.1
   '47c2298615118959235e46c46e73644fb12921c06ba49722281f23cd398c2ca5', // agy-family-monitor v1.4.0
   ...String(process.env.EXTRA_CLIENT_FINGERPRINTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
@@ -210,6 +217,7 @@ for (const sql of [
   `ALTER TABLE groups ADD COLUMN official_weekly_reset_time TEXT`,
   `ALTER TABLE groups ADD COLUMN official_weekly_updated_at INTEGER`,
   `ALTER TABLE groups ADD COLUMN official_pools_json TEXT`,
+  `ALTER TABLE groups ADD COLUMN official_leader_updated_at INTEGER`,
   `ALTER TABLE groups ADD COLUMN portal_join_code TEXT`,
   `ALTER TABLE members ADD COLUMN last_account_mode TEXT DEFAULT 'unknown'`,
   `ALTER TABLE members ADD COLUMN last_seen_account_count INTEGER DEFAULT 1`,
@@ -593,16 +601,16 @@ async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts 
   }
 
   if (Number(member.is_trusted_quota_source || 0) === 1) return;
-  const grp = db.prepare(`SELECT official_5h_updated_at, official_pools_json FROM groups WHERE group_id = ?`).get(member.group_id);
+  const grp = db.prepare(`SELECT official_5h_updated_at, official_leader_updated_at, official_pools_json FROM groups WHERE group_id = ?`).get(member.group_id);
   if (!grp || !grp.official_pools_json) return;
 
   let leaderPools = [];
   try { leaderPools = JSON.parse(grp.official_pools_json); } catch {}
   for (const item of normList) {
     const lp = leaderPools.find(x => x && x.pool_key === item.pool_key);
-    if (!lp) continue;
-    const lpUpdated = Number(lp.updated_at || grp.official_5h_updated_at || 0);
-    if (!lpUpdated || (ts - lpUpdated) > 900) continue;
+    if (!lp || lp.source === 'peer_relay') continue;
+    const lpUpdated = Number(grp.official_leader_updated_at || lp.updated_at || grp.official_5h_updated_at || 0);
+    if (!lpUpdated || (ts - lpUpdated) > LEADER_STALE_SEC) continue;
 
     // 跨重置周期瞬间（组员与组长 reset_time 不一致）自动跳过，避免正常重置误报
     const same5hCycle = !item.reset5 || !lp.reset_time || item.reset5 === lp.reset_time;
@@ -876,10 +884,12 @@ function getGroupBillingStartAt(groupId) {
 }
 
 const buildMuseEvaluation = createMuseBuilder({
-  db, nowSec, getGroupBillingStartAt, classifyModelPool, computeApiValueSummary, getGroupRules
+  db, nowSec, getGroupBillingStartAt, classifyModelPool, computeApiValueSummary,
+  getGroupRules, computeMedian, computeBucketCostUsd, usdToCny, roundUsd,
+  resolveEffectiveOfficialPools, resolvePoolCycleWindows, detectUnmonitoredDrain
 });
 
-async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
+async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts, { source = 'leader' } = {}) {
   if (!officialQuotas || typeof officialQuotas !== 'object') return;
   db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)`).run(groupId, groupId, DEFAULT_BILLING_START_AT, ts);
 
@@ -898,7 +908,8 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
         reset_time: cleanIso(raw.reset_time),
         weekly_remaining_pct: clampPct(raw.weekly_remaining_pct),
         weekly_reset_time: cleanIso(raw.weekly_reset_time),
-        updated_at: ts
+        updated_at: ts,
+        source
       };
       if (item.remaining_pct !== null || item.weekly_remaining_pct !== null) {
         merged.set(pk, item);
@@ -928,6 +939,9 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
       WHERE group_id = ?
     `).run(remWk, resetWk, ts, remWk, ts, groupId);
   }
+  if (source === 'leader') {
+    db.prepare(`UPDATE groups SET official_leader_updated_at = ? WHERE group_id = ?`).run(ts, groupId);
+  }
   if (cleanPools.length > 0) {
     let prevPools = [];
     const oldGrp = db.prepare(`SELECT official_pools_json FROM groups WHERE group_id = ?`).get(groupId);
@@ -947,6 +961,45 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts) {
       }
     }
     db.prepare(`UPDATE groups SET official_pools_json = ?, official_5h_updated_at = COALESCE(?, official_5h_updated_at) WHERE group_id = ?`).run(JSON.stringify(cleanPools), ts, groupId);
+  }
+}
+
+async function applyPeerRelayQuotaIfLeaderOffline(groupId, ts) {
+  const grp = db.prepare(`SELECT official_leader_updated_at, official_5h_updated_at FROM groups WHERE group_id = ?`).get(groupId);
+  const leaderTs = Number(grp?.official_leader_updated_at || grp?.official_5h_updated_at || 0);
+  if (leaderTs > 0 && (ts - leaderTs) <= LEADER_STALE_SEC) return; // 组长在线，不覆盖
+
+  const snaps = db.prepare(`
+    SELECT s.pool_key, s.remaining_5h_pct, s.remaining_weekly_pct, s.reset_5h_time, s.reset_weekly_time, s.reported_at
+    FROM member_quota_snapshots s
+    JOIN members m ON m.member_id = s.member_id AND m.group_id = s.group_id
+    WHERE s.group_id = ? AND s.reported_at >= ? AND m.active = 1 AND COALESCE(m.is_trusted_quota_source, 0) = 0
+    ORDER BY s.reported_at DESC
+  `).all(groupId, ts - 1800);
+  if (!snaps.length) return;
+
+  const byPool = new Map();
+  for (const r of snaps) {
+    if (!byPool.has(r.pool_key)) byPool.set(r.pool_key, []);
+    byPool.get(r.pool_key).push(r);
+  }
+  const relayPools = [];
+  for (const [pk, list] of byPool.entries()) {
+    const r5 = computeMedian(list.map(x => x.remaining_5h_pct != null ? Number(x.remaining_5h_pct) : NaN));
+    const r7 = computeMedian(list.map(x => x.remaining_weekly_pct != null ? Number(x.remaining_weekly_pct) : NaN));
+    const latest = list[0];
+    if (r5 !== null || r7 !== null) {
+      relayPools.push({
+        pool_key: pk,
+        remaining_pct: r5,
+        reset_time: latest.reset_5h_time || null,
+        weekly_remaining_pct: r7,
+        weekly_reset_time: latest.reset_weekly_time || null
+      });
+    }
+  }
+  if (relayPools.length > 0) {
+    await applyOfficialQuotaFromPlugin(groupId, { pools: relayPools }, ts, { source: 'peer_relay' });
   }
 }
 
@@ -1053,7 +1106,9 @@ async function trackDeviceAndDetectSharing({ member, deviceHash, seenAccountCoun
 
 const buildDashboardPayload = createDashboardBuilder({
   db, nowSec, getGroupBillingStartAt, classifyModelPool, getPoolEstimate,
-  computeMedian, computeApiValueSummary, getGroupRules, isStrictWhitelistMode, ensureGroupJoinCode
+  computeMedian, computeApiValueSummary, getGroupRules, isStrictWhitelistMode, ensureGroupJoinCode,
+  computeBucketCostUsd, usdToCny, roundUsd,
+  resolveEffectiveOfficialPools, resolvePoolCycleWindows, detectUnmonitoredDrain
 });
 const buildMemberDetailPayload = createDetailBuilder({
   db, nowSec, pad2, localDateStrFromSec, parseMonthRange, parseDateRange,
@@ -1651,11 +1706,13 @@ const server = http.createServer(async (req, res) => {
 
       await trackDeviceAndDetectSharing({ member, deviceHash: topDeviceHash, seenAccountCount, accountSwitches24h, ts });
       if (body.official_quotas) {
-        // 1. 所有合法成员上报的官方余量均写入快照并与组长做交叉比对
+        // 1. 所有合法成员上报的官方余量均写入快照并与在线组长做交叉比对
         await recordMemberQuotaSnapshotAndCompare({ member, officialQuotas: body.official_quotas, ts });
-        // 2. 仅组长授信设备权威覆盖家庭组顶部主余量
+        // 2. 组长开机即以组长权威核准；组长离线 >15m 时自动用在线组员中位数实时接力（并照常检测提前重置）
         if (Number(member.is_trusted_quota_source || 0) === 1) {
-          await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts);
+          await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts, { source: 'leader' });
+        } else {
+          await applyPeerRelayQuotaIfLeaderOffline(member.group_id, ts);
         }
       }
 
@@ -2201,5 +2258,5 @@ setInterval(() => {
 }, 6 * 3600 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v1.1.2 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
+  console.log(`✅ agy-radar v1.2.0 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
 });
