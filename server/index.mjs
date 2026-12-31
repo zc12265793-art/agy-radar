@@ -25,6 +25,7 @@ import {
 import { createDashboardBuilder } from './dashboard-service.mjs';
 import { createDetailBuilder } from './detail-service.mjs';
 import { createMuseBuilder, detectAndRecordWeeklyResets } from './muse-service.mjs';
+import { createLeaderWatchBuilder } from './leader-watch-service.mjs';
 import {
   LEADER_STALE_SEC,
   normalizeOfficialPoolKey,
@@ -38,7 +39,7 @@ import {
   resolveAndMigrateCanonicalDeviceHash
 } from './migrations.mjs';
 
-const SERVER_VERSION = '1.3.1';
+const SERVER_VERSION = '1.3.2';
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -878,7 +879,7 @@ function getGroupRules(groupId) {
   const r = db.prepare(`SELECT * FROM group_rules WHERE group_id = ?`).get(groupId);
   return {
     group_id: groupId,
-    max_member_5h_share_pct: Number(r?.max_member_5h_share_pct || 0),
+    max_member_5h_share_pct: r ? Number(r.max_member_5h_share_pct ?? 30) : 30,
     max_member_7d_share_pct: Number(r?.max_member_7d_share_pct || 0),
     max_member_5h_tokens: Number(r?.max_member_5h_tokens || 0),
     max_member_7d_tokens: Number(r?.max_member_7d_tokens || 0),
@@ -896,6 +897,11 @@ function getGroupBillingStartAt(groupId) {
 const buildMuseEvaluation = createMuseBuilder({
   db, nowSec, getGroupBillingStartAt, classifyModelPool, computeApiValueSummary,
   getGroupRules, computeMedian, computeBucketCostUsd, usdToCny, roundUsd,
+  resolveEffectiveOfficialPools, resolvePoolCycleWindows, detectUnmonitoredDrain
+});
+const buildLeaderWatchReport = createLeaderWatchBuilder({
+  db, nowSec, getGroupBillingStartAt, classifyModelPool, getGroupRules,
+  computeMedian, computeBucketCostUsd, usdToCny,
   resolveEffectiveOfficialPools, resolvePoolCycleWindows, detectUnmonitoredDrain
 });
 
@@ -1782,7 +1788,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 仅 /api/muse/* 只读监控口子允许 ?key= 直连，所有 /admin/* 强制走 Authorization: Bearer
-    const isMuseReadPath = req.method === 'GET' && (url.pathname === '/api/muse/status' || url.pathname === '/api/muse/brief');
+    const isMuseReadPath = req.method === 'GET' && (
+      url.pathname === '/api/muse/status' ||
+      url.pathname === '/api/muse/brief' ||
+      url.pathname === '/api/muse/leader-watch' ||
+      url.pathname === '/api/muse/leader-watch.json'
+    );
     const clientIp = resolveClientIp(req);
 
     if (!requireSuperAdmin(req, url, isMuseReadPath)) {
@@ -1813,6 +1824,22 @@ const server = http.createServer(async (req, res) => {
         'X-Content-Type-Options': 'nosniff'
       });
       return res.end(ev.notify_message + '\n');
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/api/muse/leader-watch' || url.pathname === '/api/muse/leader-watch.json')) {
+      const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
+      const preview = url.searchParams.get('preview') === '1';
+      const includeLeader = url.searchParams.get('include_leader') === '1';
+      const rep = buildLeaderWatchReport(groupId, { preview, includeLeader });
+      if (url.pathname.endsWith('.json') || url.searchParams.get('format') === 'json') {
+        return sendJson(res, 200, rep);
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(rep.message + '\n');
     }
 
     if (req.method === 'POST' && url.pathname === '/admin/rules') {

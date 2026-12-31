@@ -555,8 +555,8 @@ function renderAuditDrawer(data) {
   const gid = encodeURIComponent(grpInput.value.trim() || 'my-family');
   const k = encodeURIComponent(keyInput.value.trim());
   document.getElementById('museApiHint').innerHTML =
-    `Muse 纯文本监控口子（直接读）：<code>${esc(location.origin)}/api/muse/brief?group_id=${gid}&amp;key=${k}</code>` +
-    `Muse JSON 接口：<code>${esc(location.origin)}/api/muse/status?group_id=${gid}&amp;key=${k}</code>`;
+    `📢 Muse 大群半小时和气战报口子：<code>${esc(location.origin)}/api/muse/brief?group_id=${gid}&amp;key=${k}</code>` +
+    `🕵️‍♂️ Muse 组长私聊专属风控口子（平时 QUIET 不打扰，超 30% / 多设备共号 / 未装插件偷跑时触发私信）：<code>${esc(location.origin)}/api/muse/leader-watch?group_id=${gid}&amp;key=${k}</code>`;
   const hist = (data.reconciliation && data.reconciliation.history) || [];
   document.getElementById('quotaHistory').innerHTML = hist.length
     ? hist.map(h => `<div class="manage-row"><span>[${esc(h.pool_type)}] 剩 <strong>${h.remaining_pct}%</strong>${h.delta_drop_pct !== null ? ` · 掉${h.delta_drop_pct}% / 全员+${fmtK(h.delta_tokens)} tokens` : ''}</span><span>${STATUS_MAP[h.conservation_status] || h.conservation_status} · ${new Date(h.checked_at * 1000).toLocaleString()}</span></div>`).join('')

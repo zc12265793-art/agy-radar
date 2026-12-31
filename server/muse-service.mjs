@@ -149,9 +149,9 @@ export function createMuseBuilder({
     });
 
     const earlyResets = db.prepare(`SELECT id, pool_key, prev_weekly_pct, new_weekly_pct, early_hours, detected_at FROM pool_reset_events WHERE group_id = ? AND reset_kind = 'early_weekly' AND detected_at >= ? ORDER BY detected_at DESC LIMIT 5`).all(groupId, now - 2700);
-    const recentTampers = db.prepare(`SELECT event_type, summary FROM tamper_logs WHERE group_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 3`).all(groupId, now - 24 * 3600);
-    const reasons = recentTampers.map(t => `🛡️ 防篡改告警 [${t.event_type}]：${t.summary}`);
-    const status = earlyResets.length > 0 ? 'BONUS_EARLY_RESET' : (reasons.length > 0 ? 'ALERT' : 'OK');
+    // 大群战报保持和气纯粹，所有个人风控/防篡改/设备告警统一转入 /api/muse/leader-watch 私聊汇报组长
+    const reasons = [];
+    const status = earlyResets.length > 0 ? 'BONUS_EARLY_RESET' : 'OK';
     const fmtHM = (iso) => { const s = fmtUtc8(iso); return s ? s.slice(6) : ''; };
     const fmtMD = (iso) => { const s = fmtUtc8(iso); return s ? s.slice(0, 5) : ''; };
     const anyRelay = effPools.some(p => p.quota_source === 'peer_relay');
@@ -196,13 +196,6 @@ export function createMuseBuilder({
           : `  • ${wkLbl}：暂无消耗`);
       }
     });
-    const outdatedNames = membersOut
-      .filter(m => m.last_client_version && !/^1\.[5-9]|^[2-9]\./.test(m.last_client_version))
-      .map(m => `${m.display_name}(v${m.last_client_version})`);
-    if (outdatedNames.length > 0) {
-      lines.push('', `💡 插件升级提示：${outdatedNames.join('、')} 升级至 v1.5.0 后即可补齐 VS Code/CLI 跨端用量并开启后续全自动更新`);
-    }
-    if (reasons.length > 0) lines.push('', '🚨 安全告警：', ...reasons.map(x => `  - ${x}`));
 
     return {
       group_id: groupId, checked_at: now, status, should_notify: true,
