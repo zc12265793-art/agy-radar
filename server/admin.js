@@ -5,6 +5,7 @@ const fmt = (n) => Number(n || 0).toLocaleString();
 const fmtCny = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtK = (n) => {
   const v = Number(n || 0);
+  if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
   if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
   if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
   return String(v);
@@ -81,10 +82,10 @@ function renderOfficialPools(familyPools) {
     const warnHtml = p.has_unreported_drain
       ? `<div class="pool-warn">⚠️ 官方 5h 已耗 ${p.used_5h_pct ?? '-'}% / 周已耗 ${p.used_weekly_pct ?? '-'}%，明显高于已接入成员本轮实报（说明存在未安装插件的成员或设备消耗）</div>`
       : '';
-    const srcLabel = p.quota_source === 'peer_relay' ? '组员实时接力于 ' : '组长核准于 ';
+    const srcLabel = p.quota_source === 'peer_relay' ? '组员实时接力于 ' : p.quota_source === 'shared_live' ? '全员实时同步于 ' : '组长核准于 ';
     const upd = p.updated_at ? srcLabel + new Date(p.updated_at * 1000).toLocaleTimeString() : '待同步';
     const peerHtml = p.peer_sample_count > 0
-      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员参考中位数 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.quota_source === 'peer_relay' ? '（组长已离线 >15m，当前自动接力生效中）' : '（已与组长核准比对）'}</div>`
+      ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">👥 组员在线快照 (${p.peer_sample_count}人)：5h 剩 <strong>${p.peer_ref_5h_pct ?? '-'}%</strong> ｜ 周池剩 <strong>${p.peer_ref_weekly_pct ?? '-'}%</strong>${p.quota_source === 'peer_relay' ? '（组长离线 >15m，当前自动接力生效中）' : '（共享池单调实时仲裁生效中）'}</div>`
       : '';
     return `<div class="pool-card">
       <div class="pool-head">
@@ -96,13 +97,13 @@ function renderOfficialPools(familyPools) {
           <div class="pool-sub-lbl">⚡ 5h 周期剩余 ${reset5 ? '· ' + reset5 : ''}</div>
           <div class="pool-big">${r5 !== null ? r5 + '%' : '--%'}</div>
           <div class="bar"><div class="fill ${poolColorClass(r5)}" style="width:${Math.max(0, Math.min(100, r5 ?? 0))}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:5px;">已接入上报：${fmtK(p.reported_tokens_5h)} tokens</div>
+          <div class="muted" style="font-size:11px;margin-top:5px;">已报总吞吐：${fmtK(p.reported_throughput_5h ?? p.reported_tokens_5h)} tok · ${fmtCny(p.reported_cny_5h || 0)}</div>
         </div>
         <div class="pool-sub">
           <div class="pool-sub-lbl">📅 周额度剩余 ${reset7 ? '· ' + reset7 : ''}</div>
           <div class="pool-big">${r7 !== null ? r7 + '%' : '--%'}</div>
           <div class="bar"><div class="fill ${poolColorClass(r7)}" style="width:${Math.max(0, Math.min(100, r7 ?? 0))}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:5px;">已接入上报：${fmtK(p.reported_tokens_7d)} tokens</div>
+          <div class="muted" style="font-size:11px;margin-top:5px;">已报总吞吐：${fmtK(p.reported_throughput_7d ?? p.reported_tokens_7d)} tok · ${fmtCny(p.reported_cny_7d || 0)}</div>
         </div>
       </div>
       ${peerHtml}
@@ -288,31 +289,37 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     const trustTag = Number(m.is_trusted_quota_source || 0) === 1 ? `<span class="badge green" title="授信设备：仅此设备可更新官方 5h/周余量">👑 余量授信</span>` : '';
 
     const poolBlocks = poolKeys.map(pk => {
-      const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, cny_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: null, tokens_7d: 0, cny_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: null };
+      const pu = (m.pools_usage && m.pools_usage[pk]) || { tokens_5h: 0, throughput_5h: 0, cny_5h: 0, share_5h_pct: 0, est_pool_5h_used_pct: null, tokens_7d: 0, throughput_7d: 0, cny_7d: 0, share_7d_pct: 0, est_pool_7d_used_pct: null };
       const isClaude = /claude|gpt/i.test(pk);
       const p5 = pu.est_pool_5h_used_pct;
       const p7 = pu.est_pool_7d_used_pct;
+      const thr5 = pu.throughput_5h ?? pu.tokens_5h;
+      const thr7 = pu.throughput_7d ?? pu.tokens_7d;
       const wkLabel = pu.weekly_basis === 'early_reset' ? '📅 重置后周池' : '📅 本轮周池';
-      const val5Txt = pu.tokens_5h > 0 ? (p5 != null ? `${p5}%` : `本轮 ${fmtCny(pu.cny_5h)}`) : '0%';
-      const val7Txt = pu.tokens_7d > 0 ? (p7 != null ? `${p7}%` : `本轮 ${fmtCny(pu.cny_7d)}`) : '0%';
-      const bar5W = pu.tokens_5h > 0 ? Math.min(100, p5 != null ? p5 : pu.share_5h_pct) : 0;
-      const bar7W = pu.tokens_7d > 0 ? Math.min(100, p7 != null ? p7 : pu.share_7d_pct) : 0;
+      const val5Txt = thr5 > 0 ? (p5 != null ? `${p5}%` : `本轮 ${fmtCny(pu.cny_5h)}`) : '0%';
+      const val7Txt = thr7 > 0 ? (p7 != null ? `${p7}%` : `本轮 ${fmtCny(pu.cny_7d)}`) : '0%';
+      const bar5W = thr5 > 0 ? Math.min(100, p5 != null ? p5 : pu.share_5h_pct) : 0;
+      const bar7W = thr7 > 0 ? Math.min(100, p7 != null ? p7 : pu.share_7d_pct) : 0;
       return `<div class="m-pool-box">
         <div class="m-pool-tag ${isClaude ? 'claude' : ''}">${isClaude ? '🟠' : '💎'} ${esc(pk)} 池</div>
         <div class="m-metric">
           <div class="m-metric-row"><span>⚡ 本轮 5h</span><strong>${val5Txt}</strong></div>
           <div class="bar"><div class="fill c-5h" style="width:${bar5W}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_5h)} tok · ${fmtCny(pu.cny_5h)} · 占已报 ${pu.share_5h_pct}%${pu.unmonitored_5h ? ' (含未接入消耗)' : ''}</div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">吞吐 ${fmtK(thr5)} tok · ${fmtCny(pu.cny_5h)} · 占已报 ${pu.share_5h_pct}%${pu.unmonitored_5h ? ' (含未接入消耗)' : ''}</div>
         </div>
         <div class="m-metric">
           <div class="m-metric-row"><span>${wkLabel}</span><strong>${val7Txt}</strong></div>
           <div class="bar"><div class="fill c-7d" style="width:${bar7W}%"></div></div>
-          <div class="muted" style="font-size:11px;margin-top:2px;">${fmtK(pu.tokens_7d)} tok · ${fmtCny(pu.cny_7d)} · 占已报 ${pu.share_7d_pct}%${pu.unmonitored_7d ? ' (含未接入消耗)' : ''}</div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">吞吐 ${fmtK(thr7)} tok · ${fmtCny(pu.cny_7d)} · 占已报 ${pu.share_7d_pct}%${pu.unmonitored_7d ? ' (含未接入消耗)' : ''}</div>
         </div>
       </div>`;
     }).join('');
 
     const risks = [];
+    if (m.last_client_version) {
+      const isLatest = /^1\.[5-9]|^[2-9]\./.test(m.last_client_version);
+      risks.push(`<span class="badge ${isLatest ? 'green' : 'amber'}" title="${isLatest ? '已支持全端采集与自动升级' : '建议执行一次 git pull 升级至 v1.5.0'}">插件 v${esc(m.last_client_version)}</span>`);
+    }
     if (Number(m.tamper_count_7d || 0) > 0) risks.push(`<span class="badge red">🛡️ 疑似篡改 ${m.tamper_count_7d}次</span>`);
     if (Number(m.warn_count_7d || 0) > 0) risks.push(`<span class="badge amber">⚠️ 余量/时钟异常 ${m.warn_count_7d}次</span>`);
     if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
@@ -434,18 +441,19 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
   const ms = d.monthly.summary;
   document.getElementById('monthSummaryPills').innerHTML =
     `<span class="pill" style="border-color:rgba(245,158,11,.45);">当月 API 价值 <strong style="color:#fbbf24;">${fmtCny(ms.api_value_cny)}</strong></span>` +
-    `<span class="pill">总 Token <strong>${fmtK(ms.total_tokens)}</strong></span>` +
+    `<span class="pill" title="与本地插件面板“总 Token”完全同口径（输入+缓存+输出）">总吞吐(含缓存) <strong>${fmtK(ms.throughput_tokens ?? (ms.total_tokens + ms.cache_read_tokens))}</strong></span>` +
     `<span class="pill">输入 <strong>${fmtK(ms.input_tokens)}</strong></span>` +
     `<span class="pill">输出 <strong>${fmtK(ms.output_tokens)}</strong></span>` +
     `<span class="pill">思考 <strong>${fmtK(ms.thinking_tokens)}</strong></span>` +
     `<span class="pill">缓存 <strong>${fmtK(ms.cache_read_tokens)}</strong></span>` +
     `<span class="pill">活跃 <strong>${ms.active_days} 天</strong></span>`;
 
-  const maxDayTok = Math.max(1, ...d.monthly.days.map(x => x.total_tokens));
+  const maxDayVal = Math.max(0.01, ...d.monthly.days.map(x => Number(x.api_value_cny || 0)));
   document.getElementById('dayChart').innerHTML = d.monthly.days.map(x => {
-    const hPct = x.total_tokens > 0 ? Math.max(10, Math.round(x.total_tokens / maxDayTok * 100)) : 4;
-    const cls = `${x.total_tokens > 0 ? 'has-data' : ''} ${x.date === selectedDate ? 'active' : ''}`;
-    return `<div class="day-col ${cls}" title="${x.date}: ${fmtCny(x.api_value_cny)} · ${fmt(x.total_tokens)} tokens (${x.request_count} reqs)" onclick="selectDay('${x.date}')">
+    const hasD = (x.throughput_tokens || x.total_tokens) > 0;
+    const hPct = hasD ? Math.max(10, Math.round(Number(x.api_value_cny || 0) / maxDayVal * 100)) : 4;
+    const cls = `${hasD ? 'has-data' : ''} ${x.date === selectedDate ? 'active' : ''}`;
+    return `<div class="day-col ${cls}" title="${x.date}: ${fmtCny(x.api_value_cny)} · 总吞吐 ${fmtK(x.throughput_tokens ?? x.total_tokens)} (${x.request_count} reqs)" onclick="selectDay('${x.date}')">
       <div class="day-bar-wrap"><div class="day-bar" style="height:${hPct}%"></div></div>
       <div class="day-num">${x.day}</div>
     </div>`;
@@ -453,7 +461,7 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
 
   // 2. 当天 5h 占比 + 截至当天周池占比
   const day = d.daily;
-  document.getElementById('dDayTotal').innerHTML = `当天 API 价值 <strong style="color:#fbbf24;">${fmtCny(day.member_api_value_day_cny)}</strong>（全组当日 ${fmtCny(day.group_api_value_day_cny)}）· 消耗 ${fmt(day.member_tokens_day)} tokens（占全组当天 ${day.day_share_pct}%）`;
+  document.getElementById('dDayTotal').innerHTML = `当天 API 价值 <strong style="color:#fbbf24;">${fmtCny(day.member_api_value_day_cny)}</strong>（全组当日 ${fmtCny(day.group_api_value_day_cny)}，占 ${day.day_share_pct}%）· 总吞吐(含缓存) <strong>${fmtK(day.member_throughput_day ?? day.member_tokens_day)}</strong>（净输入+输出 ${fmtK(day.member_tokens_day)}）`;
   const main5h = day.live_5h || day.peak_5h;
   const label5h = day.live_5h ? '⚡ 当前实时 5h 占比' : (day.peak_5h ? `⚡ 当天峰值 5h 占比 (${day.peak_5h.label})` : '⚡ 当天 5h 周期占比');
   const pct5h = main5h ? main5h.share_pct : 0;
@@ -485,9 +493,9 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
     modelsEl.innerHTML = '<div class="muted">当天暂无模型消耗记录</div>';
   } else {
     modelsEl.innerHTML = d.models_breakdown.map(m => {
-      const rows = m.tiers.filter(t => t.total_tokens > 0 || t.requests > 0).map(t => `<tr>
+      const rows = m.tiers.filter(t => (t.throughput_tokens || t.total_tokens) > 0 || t.requests > 0).map(t => `<tr>
         <td><span class="tier-pill tp-${t.tier === 'unknown' ? 'none' : t.tier}">${TIER_LABEL[t.tier] || t.tier}</span></td>
-        <td><strong>${fmt(t.total_tokens)}</strong></td>
+        <td><strong>${fmt(t.throughput_tokens ?? t.total_tokens)}</strong></td>
         <td>${fmt(t.input_tokens)}</td>
         <td>${fmt(t.output_tokens)}</td>
         <td>${fmt(t.thinking_tokens)}</td>
@@ -498,10 +506,10 @@ async function loadMemberDetail(memberId, month, date, { silent = false } = {}) 
       return `<div class="model-card">
         <div class="model-head">
           <span class="model-name">${esc(m.model)}</span>
-          <span class="muted"><strong style="color:#fbbf24;">${fmtCny(m.api_value_cny)}</strong> · 合计 ${fmt(m.total_tokens)} tokens · ${fmt(m.requests)} 次请求</span>
+          <span class="muted"><strong style="color:#fbbf24;">${fmtCny(m.api_value_cny)}</strong> · 总吞吐(含缓存) ${fmtK(m.throughput_tokens ?? m.total_tokens)} · 净输入+输出 ${fmt(m.total_tokens)} · ${fmt(m.requests)} 次请求</span>
         </div>
         <table class="tier-table">
-          <thead><tr><th>思考强度 (4档)</th><th>总 Tokens</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th><th>API 价值 (¥)</th></tr></thead>
+          <thead><tr><th>思考强度 (4档)</th><th>总吞吐 (含缓存)</th><th>输入</th><th>输出</th><th>思考 Tokens</th><th>缓存命中</th><th>请求数</th><th>API 价值 (¥)</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>`;
@@ -766,6 +774,20 @@ async function resolveAllAlerts() {
   const group_id = grpInput.value.trim() || 'my-family';
   await fetch('/admin/alerts/resolve', { method: 'POST', headers: headers(), body: JSON.stringify({ group_id }) });
   loadDashboard();
+}
+
+async function triggerSelfUpdate() {
+  if (!keyInput.value.trim()) return alert('请先输入 ADMIN_KEY');
+  if (!confirm('确定通知阿里云服务器从 GitHub 拉取最新代码并自动热重启吗？（全程约 10 秒，数据零丢失）')) return;
+  try {
+    const res = await fetch('/admin/system/self-update', { method: 'POST', headers: headers(), body: '{}' });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) return alert(d.error || `触发失败 (${res.status})`);
+    alert(d.message || '已发送热更新指令，12 秒后自动刷新看板！');
+    setTimeout(() => loadDashboard({ silent: true }), 12000);
+  } catch (err) {
+    alert('网络异常：' + (err?.message || err));
+  }
 }
 
 if (keyInput.value) loadDashboard({ silent: true });

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>agy-radar v1.2 家庭组额度看板</title>
-  <link rel="stylesheet" href="/admin/admin.css?v=1.2.0" />
+  <title>agy-radar v1.3 家庭组额度看板</title>
+  <link rel="stylesheet" href="/admin/admin.css?v=1.3.0" />
 </head>
 <body>
   <div class="wrap">
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="logo">🛰️</span>
         <div>
-          <h1>agy-radar <small>v1.2</small></h1>
+          <h1>agy-radar <small>v1.3</small></h1>
           <div class="sub" id="syncBanner">家庭组额度与思考强度雷达 · 每 5 分钟自动同步</div>
         </div>
       </div>
@@ -25,6 +25,7 @@
         <button class="btn xs ghost" onclick="createGroupPrompt()" title="新建一个家庭组">＋建组</button>
         <input type="password" id="adminKey" placeholder="输入 ADMIN_KEY" class="w-md" />
         <button class="btn primary" onclick="loadDashboard()">刷新</button>
+        <button class="btn xs ghost" onclick="triggerSelfUpdate()" title="免 SSH 从 GitHub 拉取最新服务端代码并热重启">🚀 云端自更新</button>
         <button class="btn ghost" id="enrollBtn" onclick="toggleDrawer('enrollDrawer')">📩 入组申请</button>
         <button class="btn ghost" onclick="toggleDrawer('manageDrawer')">➕ 成员管理</button>
         <button class="btn ghost" id="alertBtn" onclick="toggleDrawer('auditDrawer')">⚖️ 对账与告警</button>
@@ -173,6 +174,6 @@
     </div>
   </div>
 
-  <script src="/admin/admin.js?v=1.2.0"></script>
+  <script src="/admin/admin.js?v=1.3.0"></script>
 </body>
 </html>

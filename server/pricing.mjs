@@ -53,9 +53,15 @@ function indexCatalog(raw) {
     });
   }
   if (nextMap.size === 0) return false;
+  for (const [oldK, oldV] of normalizedPricingMap.entries()) {
+    if (!nextMap.has(oldK)) nextMap.set(oldK, oldV);
+  }
   catalogData = {
-    pricing: raw.pricing,
-    placeholders: raw.placeholders && typeof raw.placeholders === 'object' ? raw.placeholders : {},
+    pricing: { ...(catalogData.pricing || {}), ...raw.pricing },
+    placeholders: {
+      ...(catalogData.placeholders || {}),
+      ...(raw.placeholders && typeof raw.placeholders === 'object' ? raw.placeholders : {})
+    },
     catalogVersion: String(raw.catalogVersion || 'bundled')
   };
   normalizedPricingMap = nextMap;
@@ -81,6 +87,35 @@ function resolvePhasedPricing(entry, atMs) {
     }
   }
   return entry;
+}
+
+export function canonicalizeCatalogModelId(rawModel) {
+  const clean = String(rawModel || '').trim();
+  if (!clean) return 'unknown';
+  const ph = catalogData.placeholders[clean] || catalogData.placeholders[clean.toUpperCase()];
+  if (ph && ph.modelId) return String(ph.modelId).trim();
+  return clean;
+}
+
+export function resolveModelPoolKey(rawModel, activeOfficialPoolKeys = null) {
+  const clean = canonicalizeCatalogModelId(rawModel);
+  const lower = clean.toLowerCase().replace(/^models\//, '').replace(/[_\s]+/g, '-');
+  const entry = normalizedPricingMap.get(lower);
+  const fam = String(entry?.family || '').toLowerCase();
+  if (
+    fam === 'claude' ||
+    fam === 'gpt' ||
+    /claude|sonnet|opus|haiku|anthropic|gpt|codex|openai|(?:^|[-_:/\s])o[134](?:$|[-_:/\s])/.test(lower)
+  ) {
+    return 'Claude & GPT';
+  }
+  const hasPool = (k) =>
+    activeOfficialPoolKeys instanceof Set
+      ? activeOfficialPoolKeys.has(k)
+      : Array.isArray(activeOfficialPoolKeys) && activeOfficialPoolKeys.includes(k);
+  if (hasPool('Carbon') && /\bcarbon\b/.test(lower)) return 'Carbon';
+  if (hasPool('Argon') && /\bargon\b/.test(lower)) return 'Argon';
+  return 'Gemini';
 }
 
 export function resolveModelPricing(rawModel, atMs = Date.now()) {

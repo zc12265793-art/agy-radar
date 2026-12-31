@@ -44,6 +44,7 @@ export function createDashboardBuilder({
     `).all(since, since, since, since, since, since5h, since5h, since7d, since7d, Math.min(since, since7d), groupId);
 
     const effPools = resolveEffectiveOfficialPools(db, groupId, groupInfo, now, computeMedian);
+    const activePoolKeys = effPools.map(p => p.pool_key);
     const poolWins = {};
     let minQueryTs = now;
     for (const p of effPools) {
@@ -57,23 +58,24 @@ export function createDashboardBuilder({
       FROM usage_buckets WHERE group_id = ? AND ts_bucket >= ?
     `).all(groupId, minQueryTs);
 
-    const mk = () => ({ tokens_5h: 0, usd_5h: 0, tokens_7d: 0, usd_7d: 0 });
+    const mk = () => ({ tokens_5h: 0, throughput_5h: 0, usd_5h: 0, tokens_7d: 0, throughput_7d: 0, usd_7d: 0 });
     const groupPoolTotals = {}, memberPoolTotals = {};
     for (const p of effPools) groupPoolTotals[p.pool_key] = mk();
     for (const r of cycleBuckets) {
-      const pk = classifyModelPool(r.model);
+      const pk = classifyModelPool(r.model, activePoolKeys);
       const w = poolWins[pk] || { start5h: since5h, startWeekly: since7d };
       const tsB = Number(r.ts_bucket || 0);
       const in5 = tsB >= w.start5h, in7 = tsB >= w.startWeekly;
       if (!in5 && !in7) continue;
       const tk = Number(r.input_tokens || 0) + Math.max(Number(r.output_tokens || 0), Number(r.thinking_tokens || 0));
+      const thr = tk + Number(r.cache_read_tokens || 0);
       const { usd } = computeBucketCostUsd(r);
       if (!groupPoolTotals[pk]) groupPoolTotals[pk] = mk();
       if (!memberPoolTotals[r.member_id]) memberPoolTotals[r.member_id] = {};
       if (!memberPoolTotals[r.member_id][pk]) memberPoolTotals[r.member_id][pk] = mk();
       for (const t of [groupPoolTotals[pk], memberPoolTotals[r.member_id][pk]]) {
-        if (in5) { t.tokens_5h += tk; t.usd_5h += usd; }
-        if (in7) { t.tokens_7d += tk; t.usd_7d += usd; }
+        if (in5) { t.tokens_5h += tk; t.throughput_5h += thr; t.usd_5h += usd; }
+        if (in7) { t.tokens_7d += tk; t.throughput_7d += thr; t.usd_7d += usd; }
       }
     }
 
@@ -84,8 +86,8 @@ export function createDashboardBuilder({
       const unmon7 = detectUnmonitoredDrain(p.used_weekly_pct, tot.tokens_7d, tot.usd_7d, p.pool_key);
       return {
         ...p,
-        reported_tokens_5h: tot.tokens_5h, reported_cny_5h: usdToCny(tot.usd_5h),
-        reported_tokens_7d: tot.tokens_7d, reported_cny_7d: usdToCny(tot.usd_7d),
+        reported_tokens_5h: tot.tokens_5h, reported_throughput_5h: tot.throughput_5h, reported_cny_5h: usdToCny(tot.usd_5h),
+        reported_tokens_7d: tot.tokens_7d, reported_throughput_7d: tot.throughput_7d, reported_cny_7d: usdToCny(tot.usd_7d),
         weekly_basis: poolWins[p.pool_key]?.weeklyBasis || 'rolling_7d',
         today_api_cny: poolToday.cny, today_api_usd: poolToday.usd,
         unmonitored_5h: unmon5, unmonitored_7d: unmon7,
@@ -111,10 +113,10 @@ export function createDashboardBuilder({
         const s5 = gt.usd_5h > 0 ? Number((mt.usd_5h / gt.usd_5h * 100).toFixed(1)) : (gt.tokens_5h > 0 ? Number((mt.tokens_5h / gt.tokens_5h * 100).toFixed(1)) : 0);
         const s7 = gt.usd_7d > 0 ? Number((mt.usd_7d / gt.usd_7d * 100).toFixed(1)) : (gt.tokens_7d > 0 ? Number((mt.tokens_7d / gt.tokens_7d * 100).toFixed(1)) : 0);
         poolsUsage[ep.pool_key] = {
-          tokens_5h: mt.tokens_5h, cny_5h: usdToCny(mt.usd_5h), share_5h_pct: s5, unmonitored_5h: ep.unmonitored_5h,
-          est_pool_5h_used_pct: (!ep.unmonitored_5h && ep.used_5h_pct != null && mt.tokens_5h > 0) ? Number((ep.used_5h_pct * s5 / 100).toFixed(1)) : null,
-          tokens_7d: mt.tokens_7d, cny_7d: usdToCny(mt.usd_7d), share_7d_pct: s7, unmonitored_7d: ep.unmonitored_7d, weekly_basis: ep.weekly_basis,
-          est_pool_7d_used_pct: (!ep.unmonitored_7d && ep.used_weekly_pct != null && mt.tokens_7d > 0) ? Number((ep.used_weekly_pct * s7 / 100).toFixed(1)) : null
+          tokens_5h: mt.tokens_5h, throughput_5h: mt.throughput_5h, cny_5h: usdToCny(mt.usd_5h), share_5h_pct: s5, unmonitored_5h: ep.unmonitored_5h,
+          est_pool_5h_used_pct: (!ep.unmonitored_5h && ep.used_5h_pct != null && mt.throughput_5h > 0) ? Number((ep.used_5h_pct * s5 / 100).toFixed(1)) : null,
+          tokens_7d: mt.tokens_7d, throughput_7d: mt.throughput_7d, cny_7d: usdToCny(mt.usd_7d), share_7d_pct: s7, unmonitored_7d: ep.unmonitored_7d, weekly_basis: ep.weekly_basis,
+          est_pool_7d_used_pct: (!ep.unmonitored_7d && ep.used_weekly_pct != null && mt.throughput_7d > 0) ? Number((ep.used_weekly_pct * s7 / 100).toFixed(1)) : null
         };
       }
       const mv = apiVal.by_member[m.member_id] || { today_cny: 0, today_usd: 0, week_7d_cny: 0, week_7d_usd: 0 };

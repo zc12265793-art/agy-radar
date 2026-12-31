@@ -5,6 +5,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   initPricingEngine,
+  canonicalizeCatalogModelId,
+  resolveModelPoolKey,
   computeBucketCostUsd,
   usdToCny,
   roundUsd,
@@ -25,15 +27,23 @@ import { createDetailBuilder } from './detail-service.mjs';
 import { createMuseBuilder, detectAndRecordWeeklyResets } from './muse-service.mjs';
 import {
   LEADER_STALE_SEC,
+  normalizeOfficialPoolKey,
+  mergeIncomingPoolsWithMonotonicity,
   resolveEffectiveOfficialPools,
   resolvePoolCycleWindows,
   detectUnmonitoredDrain
 } from './cycle-window.mjs';
+import {
+  runStartupDataHealing,
+  resolveAndMigrateCanonicalDeviceHash
+} from './migrations.mjs';
 
+const SERVER_VERSION = '1.3.0';
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || './data';
 const MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '1.4.0';
+const LATEST_CLIENT_VERSION = process.env.LATEST_CLIENT_VERSION || '1.5.0';
 const HEARTBEAT_TIMEOUT_SEC = Number(process.env.HEARTBEAT_TIMEOUT_SEC || 3600);
 const WEBHOOK_URL = process.env.WEBHOOK_URL || '';
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -201,6 +211,7 @@ db.exec(`
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const TRUSTED_CLIENT_FINGERPRINTS = new Set([
+  '3f31a06bd0c618d7ddead180616befe082b25f00dc77cc221b36b5e4d5811351', // agy-family-monitor v1.5.0
   '228cf243337d2aa91894bb4e0f6c753f94913e93871a36ea280f667fb2b3ffcf', // agy-family-monitor v1.4.2
   '78177ab781bce723928b4285192111098dc30d0fbd30732b5c2eaf2313180931', // agy-family-monitor v1.4.1
   '47c2298615118959235e46c46e73644fb12921c06ba49722281f23cd398c2ca5', // agy-family-monitor v1.4.0
@@ -274,6 +285,8 @@ db.prepare(`UPDATE groups SET billing_start_at = ? WHERE billing_start_at IS NUL
 const sha256 = (str) => crypto.createHash('sha256').update(String(str)).digest('hex');
 const PORTAL_SESSION_SECRET = sha256('agy-radar-portal-session-v1:' + ADMIN_KEY);
 const nowSec = () => Math.floor(Date.now() / 1000);
+
+runStartupDataHealing(db, { canonicalizeCatalogModelId, calcWeightedUnits, nowSec });
 
 function ensureGroupJoinCode(groupId) {
   const row = db.prepare(`SELECT portal_join_code FROM groups WHERE group_id = ?`).get(groupId);
@@ -398,11 +411,7 @@ function normalizeTier(raw) {
 }
 
 function normalizePoolKey(raw) {
-  const s = String(raw || '').toLowerCase().trim();
-  if (/claude|sonnet|opus|haiku|anthropic|gpt|codex|openai|(?:^|[-_:/\s])o[134](?:$|[-_:/\s])/.test(s)) {
-    return 'Claude & GPT';
-  }
-  return 'Gemini';
+  return normalizeOfficialPoolKey(raw);
 }
 
 function isStrictWhitelistMode() {
@@ -612,15 +621,16 @@ async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts 
     const lpUpdated = Number(grp.official_leader_updated_at || lp.updated_at || grp.official_5h_updated_at || 0);
     if (!lpUpdated || (ts - lpUpdated) > LEADER_STALE_SEC) continue;
 
-    // 跨重置周期瞬间（组员与组长 reset_time 不一致）自动跳过，避免正常重置误报
-    const same5hCycle = !item.reset5 || !lp.reset_time || item.reset5 === lp.reset_time;
-    const same7dCycle = !item.reset7 || !lp.weekly_reset_time || item.reset7 === lp.weekly_reset_time;
-    const diff5 = (same5hCycle && item.r5 !== null && lp.remaining_pct !== null && lp.remaining_pct !== undefined)
-      ? Math.abs(item.r5 - Number(lp.remaining_pct)) : 0;
-    const diff7 = (same7dCycle && item.r7 !== null && lp.weekly_remaining_pct !== null && lp.weekly_remaining_pct !== undefined)
-      ? Math.abs(item.r7 - Number(lp.weekly_remaining_pct)) : 0;
+    // 跨重置周期跳过；同周期内待机组员旧缓存（member > leader）属正常滞后绝不误告警，仅当组长最新采样明显高于组员低报 >=20% 时告警
+    const same5hCycle = Boolean(item.reset5 && lp.reset_time && item.reset5 === lp.reset_time);
+    const same7dCycle = Boolean(item.reset7 && lp.weekly_reset_time && item.reset7 === lp.weekly_reset_time);
+    const leaderIsNewer = lpUpdated >= ts - 120;
+    const under5 = (leaderIsNewer && same5hCycle && item.r5 !== null && lp.remaining_pct != null)
+      ? (Number(lp.remaining_pct) - item.r5) : 0;
+    const under7 = (leaderIsNewer && same7dCycle && item.r7 !== null && lp.weekly_remaining_pct != null)
+      ? (Number(lp.weekly_remaining_pct) - item.r7) : 0;
 
-    if (diff5 >= 15 || diff7 >= 15) {
+    if (under5 >= 20 || under7 >= 20) {
       await recordTamperEvent({
         group_id: member.group_id,
         member_id: member.member_id,
@@ -628,7 +638,7 @@ async function recordMemberQuotaSnapshotAndCompare({ member, officialQuotas, ts 
         device_hash: '',
         event_type: 'QUOTA_MISMATCH_WITH_LEADER',
         severity: 'warn',
-        summary: `成员 ${member.display_name} 上报的 [${item.pool_key}] 余量 (5h:${item.r5 ?? '-'}% / 周:${item.r7 ?? '-'}%) 与组长权威余量 (5h:${lp.remaining_pct ?? '-'}% / 周:${lp.weekly_remaining_pct ?? '-'}%) 偏差过大（疑似余量异常或登录了非本家庭组账号）`,
+        summary: `成员 ${member.display_name} 上报的 [${item.pool_key}] 余量 (5h:${item.r5 ?? '-'}% / 周:${item.r7 ?? '-'}%) 反常低于组长最新权威余量 (5h:${lp.remaining_pct ?? '-'}% / 周:${lp.weekly_remaining_pct ?? '-'}%)`,
         evidence: { pool_key: item.pool_key, member_5h: item.r5, leader_5h: lp.remaining_pct, member_7d: item.r7, leader_7d: lp.weekly_remaining_pct }
       });
     }
@@ -642,8 +652,8 @@ function computeMedian(nums) {
   return arr.length % 2 === 1 ? Number(arr[mid].toFixed(1)) : Number(((arr[mid - 1] + arr[mid]) / 2).toFixed(1));
 }
 
-function classifyModelPool(model) {
-  return normalizePoolKey(model);
+function classifyModelPool(model, activePoolKeys = null) {
+  return resolveModelPoolKey(model, activePoolKeys);
 }
 
 const rateLimitStore = new Map();
@@ -918,13 +928,24 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts, { sourc
     cleanPools = [...merged.values()];
   }
 
-  const gemPool = cleanPools.find(p => p.pool_key === 'Gemini');
+  let prevPools = [];
+  const oldGrp = db.prepare(`SELECT official_pools_json FROM groups WHERE group_id = ?`).get(groupId);
+  if (oldGrp?.official_pools_json) {
+    try { const p = JSON.parse(oldGrp.official_pools_json); if (Array.isArray(p)) prevPools = p; } catch {}
+  }
+
+  const isLeader = source === 'leader';
+  const nextPools = cleanPools.length > 0
+    ? mergeIncomingPoolsWithMonotonicity(prevPools, cleanPools, { ts, isLeader })
+    : prevPools;
+
+  const gemPool = nextPools.find(p => p.pool_key === 'Gemini');
   const p5 = officialQuotas.pool_5h;
   const pWk = officialQuotas.pool_weekly;
-  const rem5h = gemPool ? gemPool.remaining_pct : (p5 && normalizePoolKey(p5.pool_name || 'Gemini') === 'Gemini' ? clampPct(p5.remaining_pct) : null);
-  const reset5h = gemPool ? gemPool.reset_time : cleanIso(p5?.reset_time);
-  const remWk = gemPool ? gemPool.weekly_remaining_pct : (pWk && normalizePoolKey(pWk.pool_name || 'Gemini') === 'Gemini' ? clampPct(pWk.remaining_pct) : null);
-  const resetWk = gemPool ? gemPool.weekly_reset_time : cleanIso(pWk?.reset_time);
+  const rem5h = gemPool ? gemPool.remaining_pct : (isLeader && p5 && normalizePoolKey(p5.pool_name || 'Gemini') === 'Gemini' ? clampPct(p5.remaining_pct) : null);
+  const reset5h = gemPool ? gemPool.reset_time : (isLeader ? cleanIso(p5?.reset_time) : null);
+  const remWk = gemPool ? gemPool.weekly_remaining_pct : (isLeader && pWk && normalizePoolKey(pWk.pool_name || 'Gemini') === 'Gemini' ? clampPct(pWk.remaining_pct) : null);
+  const resetWk = gemPool ? gemPool.weekly_reset_time : (isLeader ? cleanIso(pWk?.reset_time) : null);
 
   if (rem5h !== null) {
     db.prepare(`
@@ -939,16 +960,11 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts, { sourc
       WHERE group_id = ?
     `).run(remWk, resetWk, ts, remWk, ts, groupId);
   }
-  if (source === 'leader') {
+  if (isLeader) {
     db.prepare(`UPDATE groups SET official_leader_updated_at = ? WHERE group_id = ?`).run(ts, groupId);
   }
-  if (cleanPools.length > 0) {
-    let prevPools = [];
-    const oldGrp = db.prepare(`SELECT official_pools_json FROM groups WHERE group_id = ?`).get(groupId);
-    if (oldGrp?.official_pools_json) {
-      try { const p = JSON.parse(oldGrp.official_pools_json); if (Array.isArray(p)) prevPools = p; } catch {}
-    }
-    const resetEvs = detectAndRecordWeeklyResets(db, groupId, prevPools, cleanPools, ts);
+  if (nextPools.length > 0) {
+    const resetEvs = detectAndRecordWeeklyResets(db, groupId, prevPools, nextPools, ts);
     for (const ev of resetEvs) {
       if (ev.reset_kind === 'early_weekly') {
         await emitAlert({
@@ -960,7 +976,7 @@ async function applyOfficialQuotaFromPlugin(groupId, officialQuotas, ts, { sourc
         });
       }
     }
-    db.prepare(`UPDATE groups SET official_pools_json = ?, official_5h_updated_at = COALESCE(?, official_5h_updated_at) WHERE group_id = ?`).run(JSON.stringify(cleanPools), ts, groupId);
+    db.prepare(`UPDATE groups SET official_pools_json = ?, official_5h_updated_at = COALESCE(?, official_5h_updated_at) WHERE group_id = ?`).run(JSON.stringify(nextPools), ts, groupId);
   }
 }
 
@@ -1120,7 +1136,12 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && url.pathname === '/healthz') {
-      return sendJson(res, 200, { ok: true, min_client_version: MIN_CLIENT_VERSION });
+      return sendJson(res, 200, {
+        ok: true,
+        server_version: SERVER_VERSION,
+        min_client_version: MIN_CLIENT_VERSION,
+        latest_client_version: LATEST_CLIENT_VERSION
+      });
     }
 
     // 零配置自动认领 & 未知成员入组申请入口（免 Token，按真实来源 IP 限流 + 一次性认领防抢注）
@@ -1530,7 +1551,8 @@ const server = http.createServer(async (req, res) => {
       const ts = nowSec();
       const accountMode = String(body.account_mode || 'family');
       const buckets = Array.isArray(body.buckets) ? body.buckets : [];
-      const topDeviceHash = sanitizeIdent(body.device_hash || (buckets[0] && buckets[0].device_hash), 'unknown').slice(0, 32);
+      const rawTopDeviceHash = sanitizeIdent(body.device_hash || (buckets[0] && buckets[0].device_hash), 'unknown').slice(0, 32);
+      const legacyDeviceHash = sanitizeIdent(body.legacy_device_hash, '').slice(0, 32);
       const seenAccountCount = Math.max(1, safeNonNegInt(body.seen_account_count_24h || 1));
       const accountSwitches24h = safeNonNegInt(body.account_switches_24h || 0);
 
@@ -1539,10 +1561,21 @@ const server = http.createServer(async (req, res) => {
       }
 
       // 所有模式统一强制执行代码指纹 + 全载荷 HMAC 完整性验签，未通过直接 403 拒收并留证
-      const integRes = await verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash: topDeviceHash, ts });
+      const integRes = await verifyClientIntegrity({ member, rawToken, body, clientVer, deviceHash: rawTopDeviceHash, ts });
       if (integRes.reject) {
         return sendJson(res, 403, { error: 'INTEGRITY_CHECK_FAILED', reason: integRes.reason });
       }
+
+      const topDeviceHash = resolveAndMigrateCanonicalDeviceHash(db, {
+        groupId: member.group_id,
+        memberId: member.member_id,
+        prevClientVer: member.last_client_version || '',
+        newClientVer: clientVer,
+        deviceHash: rawTopDeviceHash,
+        legacyDeviceHash,
+        compareSemver,
+        ts
+      });
 
       if (accountMode === 'personal_standby' && buckets.length === 0) {
         db.prepare(`
@@ -1601,7 +1634,7 @@ const server = http.createServer(async (req, res) => {
           request_count = excluded.request_count,
           tier_source = excluded.tier_source,
           updated_at = excluded.updated_at
-        WHERE usage_buckets.ts_bucket >= (excluded.updated_at - 86400)
+        WHERE usage_buckets.ts_bucket >= (excluded.updated_at - 2592000)
           AND (
             excluded.request_count > usage_buckets.request_count
             OR (excluded.input_tokens + excluded.output_tokens + excluded.thinking_tokens)
@@ -1633,8 +1666,8 @@ const server = http.createServer(async (req, res) => {
           if (alignedBucket < billingStartBucket) continue;
 
           const reportedTier = VALID_TIERS.has(b.thinking_tier) ? normalizeTier(b.thinking_tier) : 'unknown';
-          const model = sanitizeIdent(b.model, 'unknown');
-          const devHash = sanitizeIdent(b.device_hash || topDeviceHash, 'default').slice(0, 32);
+          const model = sanitizeIdent(canonicalizeCatalogModelId(b.model), 'unknown');
+          const devHash = topDeviceHash !== 'unknown' ? topDeviceHash : sanitizeIdent(b.device_hash, 'default').slice(0, 32);
           const inTok = safeNonNegInt(b.input_tokens);
           const outTok = safeNonNegInt(b.output_tokens);
           const thinkTok = safeNonNegInt(b.thinking_tokens);
@@ -1706,20 +1739,22 @@ const server = http.createServer(async (req, res) => {
 
       await trackDeviceAndDetectSharing({ member, deviceHash: topDeviceHash, seenAccountCount, accountSwitches24h, ts });
       if (body.official_quotas) {
-        // 1. 所有合法成员上报的官方余量均写入快照并与在线组长做交叉比对
         await recordMemberQuotaSnapshotAndCompare({ member, officialQuotas: body.official_quotas, ts });
-        // 2. 组长开机即以组长权威核准；组长离线 >15m 时自动用在线组员中位数实时接力（并照常检测提前重置）
-        if (Number(member.is_trusted_quota_source || 0) === 1) {
-          await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts, { source: 'leader' });
-        } else {
-          await applyPeerRelayQuotaIfLeaderOffline(member.group_id, ts);
-        }
+        const isLeader = Number(member.is_trusted_quota_source || 0) === 1;
+        await applyOfficialQuotaFromPlugin(member.group_id, body.official_quotas, ts, {
+          source: isLeader ? 'leader' : 'shared_live'
+        });
       }
 
       // 将全组预警计算从 ingest 热路径异步节流剥离，绝不阻塞客户端响应
       scheduleAsyncMuseEvaluation(member.group_id);
 
-      return sendJson(res, 200, { ok: true, accepted_buckets: accepted });
+      return sendJson(res, 200, {
+        ok: true,
+        accepted_buckets: accepted,
+        server_version: SERVER_VERSION,
+        latest_client_version: LATEST_CLIENT_VERSION
+      });
     }
 
     // 仅 /api/muse/* 只读监控口子允许 ?key= 直连，所有 /admin/* 强制走 Authorization: Bearer
@@ -2183,6 +2218,35 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/admin/system/self-update') {
+      const reqFile = path.join(DATA_DIR, '.self-update-request.json');
+      const statusFile = path.join(DATA_DIR, 'last-update-status.json');
+      let lastStatus = null;
+      try {
+        if (fs.existsSync(statusFile)) lastStatus = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+      } catch {}
+      if (req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          server_version: SERVER_VERSION,
+          latest_client_version: LATEST_CLIENT_VERSION,
+          pending: fs.existsSync(reqFile),
+          last_status: lastStatus
+        });
+      }
+      if (!checkRateLimit(`selfupdate:${clientIp}`, 3, 60_000)) {
+        return sendJson(res, 429, { error: '触发过于频繁，请 1 分钟后再试' });
+      }
+      const ts = nowSec();
+      fs.writeFileSync(reqFile, JSON.stringify({ requested_at: ts, server_version: SERVER_VERSION }, null, 2));
+      return sendJson(res, 202, {
+        ok: true,
+        triggered: true,
+        message: '已向宿主机发送 GitHub 热更新信号，约 5~15 秒内自动拉取最新代码并重启服务',
+        last_status: lastStatus
+      });
+    }
+
     if (req.method === 'GET' && url.pathname === '/admin/dashboard') {
       const groupId = sanitizeIdent(url.searchParams.get('group_id'), 'my-family');
       const hours = Math.max(1, Math.min(87600, Number(url.searchParams.get('hours') || 168)));
@@ -2258,5 +2322,5 @@ setInterval(() => {
 }, 6 * 3600 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✅ agy-radar v1.2.0 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
+  console.log(`✅ agy-radar v${SERVER_VERSION} 服务端已启动：http://0.0.0.0:${PORT}/ (成员门户) | /admin (组长后台)`);
 });

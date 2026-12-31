@@ -11,7 +11,7 @@ export function createDetailBuilder({
 
     const now = nowSec();
     const billingStart = getGroupBillingStartAt(groupId);
-    const poolFilter = (pool === 'Gemini' || pool === 'Claude & GPT') ? pool : 'all';
+    const poolFilter = ['Gemini', 'Argon', 'Carbon', 'Claude & GPT'].includes(pool) ? pool : 'all';
     const matchPool = (m) => poolFilter === 'all' || classifyModelPool(m) === poolFilter;
     const monthRange = parseMonthRange(month, tzOffsetMin, now);
 
@@ -55,9 +55,13 @@ export function createDetailBuilder({
     }
 
     const days = [...dayMap.values()].map(({ _usd, ...rest }) => ({
-      ...rest, api_value_usd: roundUsd(_usd), api_value_cny: usdToCny(_usd)
+      ...rest,
+      throughput_tokens: rest.total_tokens + rest.cache_read_tokens,
+      api_value_usd: roundUsd(_usd),
+      api_value_cny: usdToCny(_usd)
     }));
-    monthSummary.active_days = days.filter(d => d.total_tokens > 0).length;
+    monthSummary.active_days = days.filter(d => d.total_tokens > 0 || d.cache_read_tokens > 0).length;
+    monthSummary.throughput_tokens = monthSummary.total_tokens + monthSummary.cache_read_tokens;
     monthSummary.api_value_usd = roundUsd(monthUsd);
     monthSummary.api_value_cny = usdToCny(monthUsd);
 
@@ -88,14 +92,15 @@ export function createDetailBuilder({
       member_units: 0, member_tokens: 0, group_units: 0, group_tokens: 0, share_pct: 0
     }));
 
-    let mDayUnits = 0, mDayTok = 0, gDayUnits = 0, gDayTok = 0, mDayUsd = 0, gDayUsd = 0;
+    let mDayUnits = 0, mDayTok = 0, mDayThr = 0, gDayUnits = 0, gDayTok = 0, gDayThr = 0, mDayUsd = 0, gDayUsd = 0;
     for (const r of dayGroupRows) {
       const wu = Number(r.weighted_units || 0);
       const tk = Number(r.input_tokens || 0) + Math.max(Number(r.output_tokens || 0), Number(r.thinking_tokens || 0));
+      const thr = tk + Number(r.cache_read_tokens || 0);
       const { usd } = computeBucketCostUsd(r);
-      gDayUnits += wu; gDayTok += tk; gDayUsd += usd;
+      gDayUnits += wu; gDayTok += tk; gDayThr += thr; gDayUsd += usd;
       const isMe = r.member_id === memberId;
-      if (isMe) { mDayUnits += wu; mDayTok += tk; mDayUsd += usd; }
+      if (isMe) { mDayUnits += wu; mDayTok += tk; mDayThr += thr; mDayUsd += usd; }
       const sl = windows5h.find(w => r.ts_bucket >= w.startSec && r.ts_bucket < w.endSec);
       if (sl) { sl.group_units += wu; sl.group_tokens += tk; if (isMe) { sl.member_units += wu; sl.member_tokens += tk; } }
     }
@@ -142,12 +147,15 @@ export function createDetailBuilder({
     }
 
     const modelsBreakdown = [...modelMap.values()].sort((a, b) => b.total_tokens - a.total_tokens).map(({ _usd, tiers_map, ...m }) => ({
-      ...m, api_value_usd: roundUsd(_usd), api_value_cny: usdToCny(_usd),
+      ...m,
+      throughput_tokens: m.total_tokens + m.cache_read_tokens,
+      api_value_usd: roundUsd(_usd),
+      api_value_cny: usdToCny(_usd),
       tiers: tierOrder.map(t => {
         const x = tiers_map[t];
-        if (!x) return { tier: t, requests: 0, input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0, weighted_units: 0, api_value_usd: 0, api_value_cny: 0 };
+        if (!x) return { tier: t, requests: 0, input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0, throughput_tokens: 0, weighted_units: 0, api_value_usd: 0, api_value_cny: 0 };
         const { _usd: tu, ...tr } = x;
-        return { ...tr, api_value_usd: roundUsd(tu), api_value_cny: usdToCny(tu) };
+        return { ...tr, throughput_tokens: tr.total_tokens + tr.cache_read_tokens, api_value_usd: roundUsd(tu), api_value_cny: usdToCny(tu) };
       })
     }));
 
@@ -156,11 +164,11 @@ export function createDetailBuilder({
       monthly: { month: monthRange.month, summary: monthSummary, days },
       daily: {
         date: dateRange.date, is_today: isToday,
-        member_units_day: Number(mDayUnits.toFixed(2)), member_tokens_day: mDayTok,
+        member_units_day: Number(mDayUnits.toFixed(2)), member_tokens_day: mDayTok, member_throughput_day: mDayThr,
         member_api_value_day_usd: roundUsd(mDayUsd), member_api_value_day_cny: usdToCny(mDayUsd),
-        group_units_day: Number(gDayUnits.toFixed(2)), group_tokens_day: gDayTok,
+        group_units_day: Number(gDayUnits.toFixed(2)), group_tokens_day: gDayTok, group_throughput_day: gDayThr,
         group_api_value_day_usd: roundUsd(gDayUsd), group_api_value_day_cny: usdToCny(gDayUsd),
-        day_share_pct: gDayTok > 0 ? Number((mDayTok / gDayTok * 100).toFixed(1)) : 0,
+        day_share_pct: gDayUsd > 0 ? Number((mDayUsd / gDayUsd * 100).toFixed(1)) : (gDayTok > 0 ? Number((mDayTok / gDayTok * 100).toFixed(1)) : 0),
         live_5h: live5h, peak_5h: peakSlice,
         windows_5h: windows5h.map(({ startSec, endSec, ...rest }) => rest),
         weekly_7d: { member_units: Number(wmU.toFixed(2)), member_tokens: wmT, group_units: Number(wgU.toFixed(2)), group_tokens: wgT, share_pct: wgT > 0 ? Number((wmT / wgT * 100).toFixed(1)) : 0 }
