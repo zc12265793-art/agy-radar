@@ -172,7 +172,7 @@ export function createMuseBuilder({
       const r5 = p.remaining_5h_pct != null ? `${p.remaining_5h_pct}%` : '待同步';
       const r7 = p.remaining_weekly_pct != null ? `${p.remaining_weekly_pct}%` : '待同步';
       const t5 = p.reset_5h_time ? ` (${fmtHM(p.reset_5h_time)}重置)` : '';
-      const t7 = p.reset_weekly_time ? ` (${fmtMD(p.reset_weekly_time)})` : '';
+      const t7 = p.reset_weekly_time ? ` (${fmtUtc8(p.reset_weekly_time)}重置)` : '';
       const icon = pk === 'Claude & GPT' ? '🟠 Claude' : `💎 ${pk}`;
       lines.push(`${icon}：5h 剩 ${r5}${t5} ｜ 周剩 ${r7}${t7}`);
       if (dg.unmon5 || dg.unmon7) lines.push(`  ⚠️ 该池存在未接入插件成员/设备消耗，下方仅列已接入实报`);
@@ -189,10 +189,10 @@ export function createMuseBuilder({
         const wkLbl = s.weekly_basis === 'early_reset' ? '重置后周' : '本轮周';
         if (!has5 && !has7) { lines.push('  • 本轮 5h 0 ｜ 周 0（暂无消耗）'); continue; }
         lines.push(has5
-          ? `  • 5h ${s.est_pool_5h_used_pct != null ? `约用 ${s.est_pool_5h_used_pct}% (¥${s.cny_5h.toFixed(2)})` : `本轮 ¥${s.cny_5h.toFixed(2)}`}｜入 ${fmtTok(s.input_5h)} / 出 ${fmtTok(s.output_5h)} / 缓 ${fmtTok(s.cache_5h)}`
+          ? `  • 5h：${s.est_pool_5h_used_pct != null ? `约用 ${s.est_pool_5h_used_pct}% (¥${s.cny_5h.toFixed(2)})` : `¥${s.cny_5h.toFixed(2)}`}｜入 ${fmtTok(s.input_5h)} / 出 ${fmtTok(s.output_5h)} / 缓 ${fmtTok(s.cache_5h)}`
           : '  • 5h：本轮暂无消耗');
         lines.push(has7
-          ? `  • ${wkLbl} ${s.est_pool_7d_used_pct != null ? `约用 ${s.est_pool_7d_used_pct}% (¥${s.cny_7d.toFixed(2)})` : `本轮 ¥${s.cny_7d.toFixed(2)}`}｜入 ${fmtTok(s.input_7d)} / 出 ${fmtTok(s.output_7d)} / 缓 ${fmtTok(s.cache_7d)}`
+          ? `  • ${wkLbl}：${s.est_pool_7d_used_pct != null ? `约用 ${s.est_pool_7d_used_pct}% (¥${s.cny_7d.toFixed(2)})` : `¥${s.cny_7d.toFixed(2)}`}｜入 ${fmtTok(s.input_7d)} / 出 ${fmtTok(s.output_7d)} / 缓 ${fmtTok(s.cache_7d)}`
           : `  • ${wkLbl}：暂无消耗`);
       }
     });

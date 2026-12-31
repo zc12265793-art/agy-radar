@@ -38,7 +38,7 @@ import {
   resolveAndMigrateCanonicalDeviceHash
 } from './migrations.mjs';
 
-const SERVER_VERSION = '1.3.0';
+const SERVER_VERSION = '1.3.1';
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -1650,8 +1650,32 @@ const server = http.createServer(async (req, res) => {
       let accepted = 0;
       let tierTamperSample = null;
       let impossibleSample = null;
+      const v15CleanKey = `v15_ledger_clean_${member.member_id}`;
+      const isV15OrNewer = compareSemver(clientVer, '1.5.0') >= 0;
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (isV15OrNewer && buckets.length > 0) {
+          const alreadyCleaned = db.prepare(`SELECT value FROM system_settings WHERE key = ?`).get(v15CleanKey);
+          if (!alreadyCleaned || alreadyCleaned.value !== '1') {
+            let minUploadTs = Infinity;
+            for (const b of buckets) {
+              const t = Math.floor(Number(b.ts_bucket || 0) / 300) * 300;
+              if (t >= billingStartBucket && t < minUploadTs) minUploadTs = t;
+            }
+            if (Number.isFinite(minUploadTs)) {
+              // v1.5.0 首次 30 天全量回填：清掉同设备旧版 v1.4.x 因 createdAtMs/旧档位产生的错位历史桶，确保零叠加翻倍
+              db.prepare(`
+                DELETE FROM usage_buckets
+                WHERE group_id = ? AND member_id = ? AND device_hash = ? AND ts_bucket >= ?
+              `).run(member.group_id, member.member_id, topDeviceHash, minUploadTs);
+              db.prepare(`
+                INSERT INTO system_settings (key, value, updated_at) VALUES (?, '1', ?)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+              `).run(v15CleanKey, ts);
+            }
+          }
+        }
+
         db.prepare(`
           UPDATE members
           SET last_heartbeat_at = ?, last_client_version = ?, last_account_mode = 'family',
