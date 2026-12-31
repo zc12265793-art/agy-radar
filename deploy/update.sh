@@ -59,7 +59,7 @@ docker run -d \
   -e ADMIN_KEY="${EXISTING_ADMIN_KEY}" \
   -e WEBHOOK_URL="${EXISTING_WEBHOOK}" \
   -e MIN_CLIENT_VERSION="1.4.0" \
-  -e LATEST_CLIENT_VERSION="1.5.0" \
+  -e LATEST_CLIENT_VERSION="1.5.1" \
   -v "${DATA_DIR}:/app/data" \
   agy-radar:latest
 

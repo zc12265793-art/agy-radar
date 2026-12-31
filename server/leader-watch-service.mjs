@@ -146,16 +146,17 @@ export function createLeaderWatchBuilder({
       }
     }
 
-    // 2. 检测账号配对电脑异常：一号多机（真物理硬件 ID >=2 台）& 同机双号 & 高频切号
+    // 2. 检测账号配对电脑异常：超过该成员已授权设备数（默认 1 台；组长开放过双机如笔记本+服务器则为 2 台）才报警
     for (const m of members) {
+      const allowedDevs = Math.max(1, Number(m.approved_devices || 1));
       const devs = db.prepare(`
         SELECT device_hash FROM member_devices WHERE group_id = ? AND member_id = ? AND last_seen_at >= ? ORDER BY device_hash ASC
       `).all(groupId, m.member_id, now - 24 * 3600).map((d) => d.device_hash);
-      if (devs.length >= 2) {
+      if (devs.length > allowedDevs) {
         candidates.push({
           key: `multidev:${m.member_id}:${devs.join(',')}`,
           category: 'MULTI_DEVICE_SHARING',
-          summary: `📱 [一号多机预警] 成员「${m.display_name}」的家庭组账号近 24 小时在 ${devs.length} 台不同电脑硬件上登录活跃（设备指纹：${devs.map((x) => x.slice(0, 8)).join(' / ')}）`
+          summary: `📱 [超额多设备预警] 成员「${m.display_name}」近 24 小时在 ${devs.length} 台不同硬件设备上活跃，超出已授权上限 ${allowedDevs} 台（设备指纹：${devs.map((x) => x.slice(0, 8)).join(' / ')}）`
         });
       }
       if (!includeLeader && Number(m.is_trusted_quota_source || 0) === 1) continue;

@@ -322,7 +322,9 @@ function renderMemberGrid(members, officialPools = [], activeReportedCount = 1) 
     }
     if (Number(m.tamper_count_7d || 0) > 0) risks.push(`<span class="badge red">🛡️ 疑似篡改 ${m.tamper_count_7d}次</span>`);
     if (Number(m.warn_count_7d || 0) > 0) risks.push(`<span class="badge amber">⚠️ 余量/时钟异常 ${m.warn_count_7d}次</span>`);
-    if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备共号</span>`);
+    const maxDevs = Math.max(1, Number(m.approved_devices || 1));
+    if (Number(m.active_devices_24h || 0) > maxDevs) risks.push(`<span class="badge red">📱 ${m.active_devices_24h}设备(超${maxDevs}台上限)</span>`);
+    else if (Number(m.active_devices_24h || 0) >= 2) risks.push(`<span class="badge green">💻 ${m.active_devices_24h}台已授权设备</span>`);
     if (Number(m.shared_host_peers || 0) >= 1) risks.push(`<span class="badge red">💻 同机双号</span>`);
     if (Number(m.last_seen_account_count || 1) >= 2) risks.push(`<span class="badge amber">🔀 切号${m.last_account_switches_24h || 0}次</span>`);
 

@@ -39,12 +39,12 @@ import {
   resolveAndMigrateCanonicalDeviceHash
 } from './migrations.mjs';
 
-const SERVER_VERSION = '1.3.2';
+const SERVER_VERSION = '1.3.3';
 const PORT = Number(process.env.PORT || 8787);
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || './data';
 const MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '1.4.0';
-const LATEST_CLIENT_VERSION = process.env.LATEST_CLIENT_VERSION || '1.5.0';
+const LATEST_CLIENT_VERSION = process.env.LATEST_CLIENT_VERSION || '1.5.1';
 const HEARTBEAT_TIMEOUT_SEC = Number(process.env.HEARTBEAT_TIMEOUT_SEC || 3600);
 const WEBHOOK_URL = process.env.WEBHOOK_URL || '';
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -208,10 +208,19 @@ db.exec(`
     early_hours REAL,
     detected_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS member_device_tokens (
+    token_hash TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    device_hash TEXT DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
 `);
 
 const DEFAULT_BILLING_START_AT = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const TRUSTED_CLIENT_FINGERPRINTS = new Set([
+  '857060e03736cc13d96c69ba8404f5b48aeb706b200a04da4f07de8154c06792', // agy-family-monitor v1.5.1
   '3f31a06bd0c618d7ddead180616befe082b25f00dc77cc221b36b5e4d5811351', // agy-family-monitor v1.5.0
   '228cf243337d2aa91894bb4e0f6c753f94913e93871a36ea280f667fb2b3ffcf', // agy-family-monitor v1.4.2
   '78177ab781bce723928b4285192111098dc30d0fbd30732b5c2eaf2313180931', // agy-family-monitor v1.4.1
@@ -239,6 +248,7 @@ for (const sql of [
   `ALTER TABLE members ADD COLUMN portal_password_hash TEXT`,
   `ALTER TABLE members ADD COLUMN portal_registered_at INTEGER`,
   `ALTER TABLE members ADD COLUMN portal_session_ver INTEGER DEFAULT 1`,
+  `ALTER TABLE members ADD COLUMN approved_devices INTEGER DEFAULT 1`,
   `ALTER TABLE usage_buckets ADD COLUMN weighted_units REAL DEFAULT 0`,
   `ALTER TABLE member_quota_snapshots ADD COLUMN reset_5h_time TEXT`,
   `ALTER TABLE member_quota_snapshots ADD COLUMN reset_weekly_time TEXT`
@@ -288,6 +298,18 @@ const PORTAL_SESSION_SECRET = sha256('agy-radar-portal-session-v1:' + ADMIN_KEY)
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 runStartupDataHealing(db, { canonicalizeCatalogModelId, calcWeightedUnits, nowSec });
+
+// 同步存量单设备 Token 至多设备独立凭证表，并为已激活组员预开 1 次服务器 CLI 双设备并存接入票据
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_mdt_member ON member_device_tokens(member_id);
+  INSERT OR IGNORE INTO member_device_tokens (token_hash, member_id, group_id, device_hash, created_at)
+  SELECT member_token_hash, member_id, group_id, 'primary', created_at FROM members WHERE member_token_hash IS NOT NULL AND member_token_hash != '';
+`);
+if (!db.prepare(`SELECT 1 FROM system_settings WHERE key = 'migration_v1_3_3_cli_slot'`).get()) {
+  const tsInit = nowSec();
+  db.prepare(`UPDATE members SET allow_auto_claim = 1, approved_devices = MAX(COALESCE(approved_devices, 1), 2) WHERE active = 1 AND COALESCE(is_trusted_quota_source, 0) = 0`).run();
+  db.prepare(`INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('migration_v1_3_3_cli_slot', '1', ?)`).run(tsInit);
+}
 
 function ensureGroupJoinCode(groupId) {
   const row = db.prepare(`SELECT portal_join_code FROM groups WHERE group_id = ?`).get(groupId);
@@ -1083,15 +1105,16 @@ async function trackDeviceAndDetectSharing({ member, deviceHash, seenAccountCoun
       SELECT device_hash FROM member_devices
       WHERE group_id = ? AND member_id = ? AND last_seen_at >= ?
     `).all(member.group_id, member.member_id, ts - 24 * 3600);
+    const allowedDevs = Math.max(1, Number(member.approved_devices || 1));
 
-    if (recentDevices.length >= 2) {
+    if (recentDevices.length > allowedDevs) {
       await emitAlert({
         group_id: member.group_id,
         member_id: member.member_id,
         alert_type: 'MULTI_DEVICE_SHARING',
         severity: 'warn',
-        message: `成员 ${member.display_name} 近 24 小时在 ${recentDevices.length} 台不同设备上活跃（疑似多设备共号）`,
-        detail: { device_count: recentDevices.length, devices: recentDevices.map(d => d.device_hash.slice(0, 8)) }
+        message: `成员 ${member.display_name} 近 24 小时在 ${recentDevices.length} 台不同设备上活跃（超出已授权 ${allowedDevs} 台上限，疑似多设备共号）`,
+        detail: { device_count: recentDevices.length, allowed_devices: allowedDevs, devices: recentDevices.map(d => d.device_hash.slice(0, 8)) }
       });
     }
 
@@ -1172,19 +1195,29 @@ const server = http.createServer(async (req, res) => {
       `).get(accountHash);
 
       if (matched) {
-        if (Number(matched.allow_auto_claim || 0) === 1) {
+        if (Number(matched.allow_auto_claim || 0) >= 1) {
           const rawMemberToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
+          const tokHash = sha256(rawMemberToken);
           db.exec('BEGIN IMMEDIATE');
           try {
             const changed = db.prepare(`
               UPDATE members
-              SET member_token_hash = ?, allow_auto_claim = 0, last_client_version = ?, last_heartbeat_at = COALESCE(last_heartbeat_at, ?)
-              WHERE member_id = ? AND allow_auto_claim = 1
-            `).run(sha256(rawMemberToken), clientVer, ts, matched.member_id);
+              SET member_token_hash = CASE WHEN last_heartbeat_at IS NULL THEN ? ELSE member_token_hash END,
+                  allow_auto_claim = MAX(0, COALESCE(allow_auto_claim, 1) - 1),
+                  last_client_version = ?,
+                  last_heartbeat_at = COALESCE(last_heartbeat_at, ?)
+              WHERE member_id = ? AND COALESCE(allow_auto_claim, 0) >= 1
+            `).run(tokHash, clientVer, ts, matched.member_id);
+            if (changed.changes > 0) {
+              db.prepare(`
+                INSERT OR REPLACE INTO member_device_tokens (token_hash, member_id, group_id, device_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+              `).run(tokHash, matched.member_id, matched.group_id, deviceHash, ts);
+            }
             db.prepare(`DELETE FROM pending_enrollments WHERE account_hash = ?`).run(accountHash);
             db.exec('COMMIT');
             if (!changed.changes) {
-              return sendJson(res, 200, { status: 'already_claimed', message: '该邮箱已被认领锁定，如需换机请联系组长点击「允许重领」' });
+              return sendJson(res, 200, { status: 'already_claimed', message: '该邮箱已被认领锁定，如需新增设备请联系组长点击「允许新设备/重领」' });
             }
           } catch (e) {
             try { db.exec('ROLLBACK'); } catch {}
@@ -1530,9 +1563,15 @@ const server = http.createServer(async (req, res) => {
       const rawToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
       if (!rawToken) return sendJson(res, 401, { error: 'MISSING_MEMBER_TOKEN' });
 
+      const tokHash = sha256(rawToken);
       const member = db.prepare(`
-        SELECT * FROM members WHERE member_token_hash = ? AND active = 1
-      `).get(sha256(rawToken));
+        SELECT m.* FROM members m
+        WHERE m.active = 1 AND (
+          m.member_token_hash = ?
+          OR EXISTS (SELECT 1 FROM member_device_tokens t WHERE t.token_hash = ? AND t.member_id = m.member_id)
+        )
+        LIMIT 1
+      `).get(tokHash, tokHash);
       if (!member) return sendJson(res, 403, { error: 'INVALID_OR_DISABLED_MEMBER_TOKEN' });
 
       if (!checkRateLimit(`ingest:${member.member_id}`, 20, 60_000)) {
@@ -1656,7 +1695,7 @@ const server = http.createServer(async (req, res) => {
       let accepted = 0;
       let tierTamperSample = null;
       let impossibleSample = null;
-      const v15CleanKey = `v15_ledger_clean_${member.member_id}`;
+      const v15CleanKey = `v15_ledger_clean_${member.member_id}_${topDeviceHash}`;
       const isV15OrNewer = compareSemver(clientVer, '1.5.0') >= 0;
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -2040,6 +2079,7 @@ const server = http.createServer(async (req, res) => {
         db.prepare(`INSERT OR IGNORE INTO groups (group_id, name, billing_start_at, created_at) VALUES (?, ?, ?, ?)`)
           .run(targetGroupId, targetGroupId, DEFAULT_BILLING_START_AT, ts);
         db.prepare(`UPDATE members SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
+        db.prepare(`UPDATE member_device_tokens SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
         db.prepare(`UPDATE OR IGNORE usage_buckets SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
         db.prepare(`DELETE FROM usage_buckets WHERE member_id = ? AND group_id != ?`).run(memberId, targetGroupId);
         db.prepare(`UPDATE OR IGNORE member_devices SET group_id = ? WHERE member_id = ?`).run(targetGroupId, memberId);
@@ -2069,6 +2109,7 @@ const server = http.createServer(async (req, res) => {
         db.prepare(`DELETE FROM member_quota_snapshots WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM tamper_logs WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM alerts WHERE member_id = ?`).run(memberId);
+        db.prepare(`DELETE FROM member_device_tokens WHERE member_id = ?`).run(memberId);
         db.prepare(`DELETE FROM members WHERE member_id = ?`).run(memberId);
         db.exec('COMMIT');
       } catch (e) {
@@ -2114,14 +2155,22 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (body.allow_reclaim) {
-        db.prepare(`UPDATE members SET allow_auto_claim = 1, active = 1 WHERE member_id = ?`).run(memberId);
+        db.prepare(`
+          UPDATE members
+          SET allow_auto_claim = 1, active = 1,
+              approved_devices = CASE WHEN last_heartbeat_at IS NOT NULL THEN MAX(COALESCE(approved_devices, 1), 2) ELSE COALESCE(approved_devices, 1) END
+          WHERE member_id = ?
+        `).run(memberId);
         return sendJson(res, 200, { ok: true, member_id: memberId, allow_auto_claim: 1 });
       }
 
       if (body.rotate_token) {
         const newToken = 'rdr_' + crypto.randomBytes(24).toString('hex');
+        const newHash = sha256(newToken);
+        db.prepare(`DELETE FROM member_device_tokens WHERE member_id = ?`).run(memberId);
         db.prepare(`UPDATE members SET member_token_hash = ?, active = 1, allow_auto_claim = 1 WHERE member_id = ?`)
-          .run(sha256(newToken), memberId);
+          .run(newHash, memberId);
+        db.prepare(`INSERT INTO member_device_tokens (token_hash, member_id, group_id, device_hash, created_at) VALUES (?, ?, ?, 'primary', ?)`).run(newHash, memberId, target.group_id, nowSec());
         return sendJson(res, 200, {
           ok: true,
           member_id: memberId,

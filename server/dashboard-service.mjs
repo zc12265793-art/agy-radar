@@ -23,7 +23,7 @@ export function createDashboardBuilder({
 
     const rawLeaderboard = db.prepare(`
       SELECT
-        m.member_id, m.display_name, m.active, m.allow_auto_claim, m.is_trusted_quota_source,
+        m.member_id, m.display_name, m.active, m.allow_auto_claim, m.approved_devices, m.is_trusted_quota_source,
         m.allowed_account_hash, m.portal_password_hash, m.portal_registered_at,
         m.last_heartbeat_at, m.last_client_version, m.last_account_mode,
         m.last_seen_account_count, m.last_account_switches_24h,
@@ -132,7 +132,7 @@ export function createDashboardBuilder({
       };
       if (!isAdmin) return { ...common, is_self: m.member_id === viewerMemberId };
       return {
-        ...common, allow_auto_claim: m.allow_auto_claim, last_client_version: m.last_client_version,
+        ...common, allow_auto_claim: m.allow_auto_claim, approved_devices: Math.max(1, Number(m.approved_devices || 1)), last_client_version: m.last_client_version,
         portal_registered: Boolean(m.portal_password_hash), portal_registered_at: m.portal_registered_at || null,
         account_hash_prefix: m.allowed_account_hash ? String(m.allowed_account_hash).slice(0, 8) : '',
         last_seen_account_count: m.last_seen_account_count, last_account_switches_24h: m.last_account_switches_24h,

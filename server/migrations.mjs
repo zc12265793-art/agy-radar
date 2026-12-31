@@ -170,12 +170,11 @@ export function resolveAndMigrateCanonicalDeviceHash(db, {
   const toMigrate = new Set();
   if (legacyDeviceHash && legacyDeviceHash !== 'unknown' && legacyDeviceHash !== deviceHash) {
     toMigrate.add(legacyDeviceHash);
-  }
-  // 从 <1.5.0 首次升级到 >=1.5.0 时，若该成员此前仅有唯一 1 个旧设备哈希，自动无损桥接至新硬件 UUID，防止 30 天回填翻倍
-  if (compareSemver(newClientVer, '1.5.0') >= 0 && (!prevClientVer || compareSemver(prevClientVer, '1.5.0') < 0)) {
-    const prevDevs = db.prepare(`SELECT DISTINCT device_hash FROM member_devices WHERE group_id = ? AND member_id = ?`).all(groupId, memberId);
-    if (prevDevs.length === 1 && prevDevs[0].device_hash !== deviceHash) {
-      toMigrate.add(prevDevs[0].device_hash);
+    const legAlias = db.prepare(`
+      SELECT canonical_hash FROM device_aliases WHERE group_id = ? AND member_id = ? AND alias_hash = ?
+    `).get(groupId, memberId, legacyDeviceHash);
+    if (legAlias?.canonical_hash && legAlias.canonical_hash !== deviceHash) {
+      toMigrate.add(legAlias.canonical_hash);
     }
   }
 
