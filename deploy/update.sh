@@ -45,7 +45,7 @@ if [ -z "$EXISTING_ADMIN_KEY" ]; then
   exit 1
 fi
 
-git fetch origin main --tags
+git fetch origin main --tags --force
 git reset --hard origin/main
 cp -f "${APP_DIR}/deploy/update.sh" "${APP_DIR}/update.sh" 2>/dev/null || true
 chmod +x "${APP_DIR}/deploy/update.sh" "${APP_DIR}/update.sh" 2>/dev/null || true
